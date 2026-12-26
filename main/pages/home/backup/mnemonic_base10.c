@@ -2,7 +2,7 @@
 
 #include "mnemonic_base10.h"
 #include "../../../core/key.h"
-#include "../../../qr/encoder.h"
+#include "../../../qr/seedqr.h"
 #include "../../shared/kef_encrypt_page.h"
 #include "../../../ui/dialog.h"
 #include "../../../ui/theme.h"
@@ -169,7 +169,7 @@ void mnemonic_base10_page_create(lv_obj_t *parent, void (*return_cb)(void)) {
   // ВЫЗОВ ШИФРОВАНИЯ ИЗ KEF_ENCRYPT_PAGE (Как в QR, без варнингов)
   kef_encrypt_page_create(lv_screen_active(), base10_encrypt_return_cb,
                           base10_encrypt_success_cb, compact_seed_data,
-                          compact_seed_len, NULL);
+                          compact_seed_len, NULL, true);
 
   free(compact_seed_data); 
 }

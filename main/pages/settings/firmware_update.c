@@ -25,7 +25,6 @@
 
 #define UPDATE_TASK_STACK_SIZE 12288
 
-static void (*return_callback)(void) = NULL;
 static lv_obj_t *verify_dialog = NULL;
 static lv_obj_t *install_screen = NULL;
 static lv_obj_t *install_bar = NULL;
@@ -70,10 +69,7 @@ static void install_task(void *arg) {
 // ── Install progress screen ──
 
 static void destroy_install_screen(void) {
-  if (install_screen) {
-    lv_obj_del(install_screen);
-    install_screen = NULL;
-  }
+  ui_delete_obj(&install_screen);
   install_bar = NULL;
   install_label = NULL;
 }
@@ -127,10 +123,7 @@ static void poll_timer_cb(lv_timer_t *timer) {
 
   if (!installing) {
     // Verification finished
-    if (verify_dialog) {
-      lv_obj_del(verify_dialog);
-      verify_dialog = NULL;
-    }
+    ui_delete_obj(&verify_dialog);
     if (task_result != 0) {
       dialog_show_error_timeout(task_err, NULL, 0);
       return;
@@ -151,8 +144,8 @@ static void poll_timer_cb(lv_timer_t *timer) {
     dialog_show_error_timeout(task_err, NULL, 0);
     return;
   }
-  dialog_show_info("Firmware Update", "Update installed.\nRestarting...",
-                   restart_cb, NULL, DIALOG_STYLE_FULLSCREEN);
+  dialog_show_acknowledge("Firmware Update", "Update installed.", "Restart",
+                          restart_cb, NULL, DIALOG_STYLE_FULLSCREEN);
 }
 
 static void start_task(TaskFunction_t fn, const char *name) {
@@ -163,10 +156,7 @@ static void start_task(TaskFunction_t fn, const char *name) {
   if (xTaskCreatePinnedToCore(fn, name, UPDATE_TASK_STACK_SIZE, NULL, 5, NULL,
                               1) != pdPASS) {
     __atomic_store_n(&task_running, false, __ATOMIC_RELEASE);
-    if (verify_dialog) {
-      lv_obj_del(verify_dialog);
-      verify_dialog = NULL;
-    }
+    ui_delete_obj(&verify_dialog);
     if (installing) {
       installing = false;
       destroy_install_screen();
@@ -200,16 +190,10 @@ static void file_selected_cb(const char *full_path, const char *dir,
   start_task(verify_task, "fw_verify");
 }
 
-static void browser_return_cb(void) {
-  if (return_callback)
-    return_callback();
-}
-
 // ── Public lifecycle ──
 
 void firmware_update_page_create(lv_obj_t *parent, void (*return_cb)(void)) {
   session_cleanup_register(firmware_update_page_destroy);
-  return_callback = return_cb;
   verify_dialog = NULL;
   install_screen = NULL;
   install_bar = NULL;
@@ -220,15 +204,13 @@ void firmware_update_page_create(lv_obj_t *parent, void (*return_cb)(void)) {
   sd_file_browser_config_t cfg = {
       .title = "Firmware Update",
       .on_file_selected = file_selected_cb,
-      .return_cb = browser_return_cb,
+      .return_cb = return_cb,
       .max_file_size = 0x600000, /* OTA slot size */
   };
   sd_file_browser_create(parent, &cfg);
 }
 
 void firmware_update_page_show(void) { sd_file_browser_show(); }
-
-void firmware_update_page_hide(void) { sd_file_browser_hide(); }
 
 void firmware_update_page_destroy(void) {
   while (__atomic_load_n(&task_running, __ATOMIC_ACQUIRE))
@@ -238,11 +220,7 @@ void firmware_update_page_destroy(void) {
     lv_timer_del(poll_timer);
     poll_timer = NULL;
   }
-  if (verify_dialog) {
-    lv_obj_del(verify_dialog);
-    verify_dialog = NULL;
-  }
+  ui_delete_obj(&verify_dialog);
   destroy_install_screen();
   sd_file_browser_destroy();
-  return_callback = NULL;
 }

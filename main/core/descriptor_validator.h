@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "miniscript_policy.h"
+#include "registry.h"
 #include "storage.h"
 #include "wallet.h"
 
@@ -24,8 +25,8 @@ typedef enum {
    * descriptor tpub, or vice versa). */
   VALIDATION_NETWORK_MISMATCH,
   /* Same descriptor (h-normalized BIP-380 checksum match) is already loaded in
-   * the current session. Use descriptor_validator_get_duplicate_id() to fetch
-   * the name of the existing entry. */
+   * the current session. The completion outcome's registry_id names the
+   * existing entry. */
   VALIDATION_DUPLICATE,
   /* Descriptor uses uppercase 'H' as the hardened-derivation marker. Only
    * '\'' and 'h' are accepted; coordinators emitting 'H' must be reconfigured.
@@ -59,10 +60,22 @@ typedef enum {
    * sortedmulti() or pk() parses but has no address, and its scriptPubKey is
    * longer than signing reads. */
   VALIDATION_UNSUPPORTED_TOP_LEVEL,
+  /* The descriptor passed every check and was approved, but could not be
+   * stored: the registry is full, its name is taken on flash, or the backup
+   * could not be encrypted or written. */
+  VALIDATION_STORE_FAILED,
 } descriptor_validation_result_t;
 
-typedef void (*validation_complete_cb)(descriptor_validation_result_t result,
-                                       void *user_data);
+typedef struct {
+  descriptor_validation_result_t result;
+  /* Set for VALIDATION_DUPLICATE (existing session entry id) and
+   * VALIDATION_SUCCESS on a keyed load (registered session id).
+   * Empty string otherwise (including watch-only loads). */
+  char registry_id[REGISTRY_ID_MAX_LEN];
+} descriptor_validation_outcome_t;
+
+typedef void (*validation_complete_cb)(
+    const descriptor_validation_outcome_t *outcome, void *user_data);
 
 /* UI-agnostic warning-confirmation callback: render `message` as a danger-style
  * confirmation (e.g. purpose/script binding mismatch) and call `proceed` with
@@ -87,6 +100,8 @@ typedef enum {
 #define DESCRIPTOR_INFO_MAX_KEYS MINISCRIPT_POLICY_MAX_KEYS
 typedef struct {
   bool is_multisig;
+  /* Multisig only: sortedmulti() rather than multi(). */
+  bool is_sorted;
   bool is_miniscript;
   uint32_t threshold;
   uint32_t num_keys;
@@ -106,22 +121,31 @@ typedef struct {
   const char *script_type;
 } descriptor_info_t;
 
+// The confirmation info of `descriptor`, written as `descriptor_str`, whose
+// key `our_key_index` is ours, -1 when none is known
+bool descriptor_info_extract(struct wally_descriptor *descriptor,
+                             const char *descriptor_str, int our_key_index,
+                             descriptor_info_t *info);
+
+// The policy of `info` in a few words: "sortedmulti 2 of 3", "Single-sig"...
+void descriptor_info_policy_name(const descriptor_info_t *info, char *out,
+                                 size_t out_len);
+
 // UI-agnostic info confirmation callback: show descriptor info, call proceed()
-// with result.
+// with result. user_data is the one passed to descriptor_validate_and_load*.
 typedef void (*validation_info_confirm_cb)(const descriptor_info_t *info,
                                            void (*proceed)(bool confirmed,
-                                                           void *user_data));
+                                                           void *user_data),
+                                           void *user_data);
 
-// Future persistent-registration hook, used to collect the registry ID and
-// storage location once descriptor registration is re-enabled with encrypted
-// descriptor backups.
+// UI-agnostic ID and storage-location callback for persistent registration.
 typedef void (*validation_id_loc_cb)(void (*proceed)(const char *id,
                                                      storage_location_t loc,
                                                      void *user_data),
                                      void *user_data);
 
 // Validate a descriptor against the loaded key and load it into the session
-// registry. Runs the checks of descriptor_validate_keyed, then rejects a
+// registry. Runs the checks of descriptor_validate_keyed_parsed, then rejects a
 // session duplicate. On purpose/script binding mismatch, uses confirm_cb to
 // prompt the user (NULL = auto-decline). Then uses info_confirm_cb to show
 // descriptor info (NULL = auto-confirm). Calls callback with the result (async
@@ -132,28 +156,30 @@ void descriptor_validate_and_load(const char *descriptor_str,
                                   validation_complete_cb callback,
                                   validation_confirm_cb confirm_cb,
                                   validation_info_confirm_cb info_confirm_cb,
-                                  validation_id_loc_cb id_loc_cb,
                                   void *user_data);
 
-/* Infer a descriptor's network by trying to parse it as mainnet, then testnet.
- * Writes the network to *network_out and returns true on success; returns false
- * if the descriptor parses on neither (xpub keys parse only on mainnet, tpub
- * only on testnet, so the result is unambiguous for extended-key descriptors).
- */
-KERN_WARN_UNUSED_RESULT bool
-descriptor_infer_network(const char *descriptor_str,
-                         wallet_network_t *network_out);
+// Same, registering under the id and location id_loc_cb gives, and without
+// the session dedup: a descriptor already loaded may be registered again
+// under another id. A NULL id_loc_cb is descriptor_validate_and_load.
+void descriptor_validate_and_load_persistent(
+    const char *descriptor_str, validation_complete_cb callback,
+    validation_confirm_cb confirm_cb,
+    validation_info_confirm_cb info_confirm_cb, validation_id_loc_cb id_loc_cb,
+    void *user_data);
 
 /* Watch-only (keyless) variant of descriptor_validate_and_load: validates and
  * loads a descriptor for address viewing without a loaded master key, and
  * refuses (VALIDATION_INTERNAL_ERROR) while one is loaded. Skips the
  * fingerprint match and xpub verification; otherwise reuses
  * the same parse/script checks, the same "Load?" info dialog (info_confirm_cb),
- * and session dedup. The caller must have set the watch-only network first (via
- * wallet_set_watch_only). On confirm the descriptor is registered watch-only.
+ * and session dedup. On confirm the descriptor is registered and watch-only
+ * mode starts (wallet_set_watch_only); the caller leaves it with
+ * wallet_clear_watch_only. The network comes from the keys: mainnet when the
+ * descriptor parses there, else `test_network`, testnet or regtest, whose keys
+ * are the same.
  */
 void descriptor_validate_and_load_watch_only(
-    const char *descriptor_str, wallet_network_t network,
+    const char *descriptor_str, wallet_network_t test_network,
     validation_complete_cb callback, validation_info_confirm_cb info_confirm_cb,
     void *user_data);
 
@@ -168,28 +194,12 @@ void descriptor_validate_and_load_watch_only(
  * The first such key, which registry_add_parsed() records as the registry's
  * own key, must be an xpub 1 to MAX_KEYPATH_ORIGIN_DEPTH steps deep
  * (VALIDATION_UNSUPPORTED_KEY_ORIGIN otherwise). Requires a loaded key. On
- * success *key_index_out (optional) receives that first key's index. */
-KERN_WARN_UNUSED_RESULT descriptor_validation_result_t
-descriptor_validate_keyed(const char *descriptor_str, int *key_index_out);
-/* Same, handing the parsed descriptor over on success (free with
- * wally_descriptor_free, or pass it to registry_add_parsed). */
+ * success *key_index_out (optional) receives that first key's index and
+ * *descriptor_out the parsed descriptor (free with wally_descriptor_free, or
+ * pass it to registry_add_parsed). */
 KERN_WARN_UNUSED_RESULT descriptor_validation_result_t
 descriptor_validate_keyed_parsed(const char *descriptor_str,
                                  struct wally_descriptor **descriptor_out,
                                  int *key_index_out);
-
-/* When a VALIDATION_DUPLICATE result has just been delivered, copy the ID of
- * the existing registry entry into `out` and return true. Returns false if no
- * duplicate ID is pending (e.g. result was not DUPLICATE, or the buffer is
- * too small). The pending ID is reset on the next descriptor_validate_and_load
- * call. */
-KERN_WARN_UNUSED_RESULT bool
-descriptor_validator_get_duplicate_id(char *out, size_t out_len);
-
-/* After VALIDATION_SUCCESS from a keyed load, copy the session registry id the
- * descriptor was registered under into `out`. Returns false for watch-only
- * loads or when no load has succeeded since the last validate call. */
-KERN_WARN_UNUSED_RESULT bool descriptor_validator_get_loaded_id(char *out,
-                                                                size_t out_len);
 
 #endif // DESCRIPTOR_VALIDATOR_H

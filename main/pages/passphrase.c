@@ -51,13 +51,14 @@ static void keyboard_ready_cb(lv_event_t *e) {
   char before_hex[BIP32_KEY_FINGERPRINT_LEN * 2 + 1];
   char after_hex[BIP32_KEY_FINGERPRINT_LEN * 2 + 1];
   char *mnemonic = NULL;
-  if (!key_get_fingerprint_hex(before_hex) || !key_get_mnemonic(&mnemonic))
-    return;
   bool ok =
+      key_get_fingerprint_hex(before_hex) && key_get_mnemonic(&mnemonic) &&
       key_mnemonic_passphrase_fingerprint_hex(mnemonic, passphrase, after_hex);
   SECURE_FREE_STRING(mnemonic);
-  if (!ok)
+  if (!ok) {
+    dialog_show_error_timeout("Failed to derive the new fingerprint", NULL, 0);
     return;
+  }
 
   lv_color32_t c = lv_color_to_32(highlight_color(), LV_OPA_COVER);
   uint32_t highlight = (c.red << 16) | (c.green << 8) | c.blue;
@@ -94,26 +95,19 @@ void passphrase_page_create(lv_obj_t *parent, void (*return_cb)(void),
 }
 
 void passphrase_page_show(void) {
-  if (passphrase_screen)
-    lv_obj_clear_flag(passphrase_screen, LV_OBJ_FLAG_HIDDEN);
-  if (text_input.keyboard)
-    lv_obj_clear_flag(text_input.keyboard, LV_OBJ_FLAG_HIDDEN);
+  ui_show(passphrase_screen);
+  ui_show(text_input.keyboard);
 }
 
 void passphrase_page_hide(void) {
-  if (passphrase_screen)
-    lv_obj_add_flag(passphrase_screen, LV_OBJ_FLAG_HIDDEN);
-  if (text_input.keyboard)
-    lv_obj_add_flag(text_input.keyboard, LV_OBJ_FLAG_HIDDEN);
+  ui_hide(passphrase_screen);
+  ui_hide(text_input.keyboard);
 }
 
 void passphrase_page_destroy(void) {
   session_cleanup_unregister(passphrase_page_destroy);
   ui_text_input_destroy(&text_input);
-  if (passphrase_screen) {
-    lv_obj_del(passphrase_screen);
-    passphrase_screen = NULL;
-  }
+  ui_delete_obj(&passphrase_screen);
   return_callback = NULL;
   success_callback = NULL;
 }

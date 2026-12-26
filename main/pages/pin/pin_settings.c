@@ -17,7 +17,6 @@
 // ---------------------------------------------------------------------------
 
 static ui_menu_t *settings_menu = NULL;
-static lv_obj_t *settings_screen = NULL;
 static void (*return_callback)(void) = NULL;
 
 // Wipe threshold detail page
@@ -36,8 +35,7 @@ static void destroy_threshold_page(void);
 
 static void change_pin_done(void) {
   pin_page_destroy();
-  if (settings_menu)
-    ui_menu_show(settings_menu);
+  ui_menu_show(settings_menu);
 }
 
 // PIN was already verified to enter this page, so go straight to setup
@@ -81,12 +79,7 @@ static void show_threshold_page(void) {
       threshold_options, sel, threshold_dropdown_cb, threshold_back_cb);
 }
 
-static void destroy_threshold_page(void) {
-  if (threshold_screen) {
-    lv_obj_delete(threshold_screen);
-    threshold_screen = NULL;
-  }
-}
+static void destroy_threshold_page(void) { ui_delete_obj(&threshold_screen); }
 
 // ---------------------------------------------------------------------------
 // Disable PIN
@@ -115,15 +108,6 @@ static void disable_pin_cb(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Menu callbacks
-// ---------------------------------------------------------------------------
-
-static void settings_back_cb(void) {
-  if (return_callback)
-    return_callback();
-}
-
-// ---------------------------------------------------------------------------
 // Public lifecycle
 // ---------------------------------------------------------------------------
 
@@ -134,23 +118,13 @@ void pin_settings_page_create(lv_obj_t *parent, void (*return_cb)(void)) {
   settings_menu = NULL;
   threshold_screen = NULL;
   return_callback = return_cb;
-  settings_screen = theme_create_page_container(parent);
-  settings_menu =
-      ui_menu_create(settings_screen, "PIN Settings", settings_back_cb);
+  settings_menu = ui_menu_create(parent, "PIN Settings", return_cb);
   ui_menu_add_entry(settings_menu, "Change PIN", change_pin_cb);
   ui_menu_add_entry(settings_menu, "Wipe Threshold", show_threshold_page);
   ui_menu_add_entry(settings_menu, "Disable PIN", disable_pin_cb);
 }
 
-void pin_settings_page_show(void) {
-  if (settings_menu)
-    ui_menu_show(settings_menu);
-}
-
-void pin_settings_page_hide(void) {
-  if (settings_menu)
-    ui_menu_hide(settings_menu);
-}
+void pin_settings_page_show(void) { ui_menu_show(settings_menu); }
 
 void pin_settings_page_destroy(void) {
   session_cleanup_unregister(pin_settings_page_destroy);
@@ -158,10 +132,6 @@ void pin_settings_page_destroy(void) {
   if (settings_menu) {
     ui_menu_destroy(settings_menu);
     settings_menu = NULL;
-  }
-  if (settings_screen) {
-    lv_obj_delete(settings_screen);
-    settings_screen = NULL;
   }
   return_callback = NULL;
 }

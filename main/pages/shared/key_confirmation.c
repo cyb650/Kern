@@ -4,7 +4,7 @@
 #include "../../core/secp_hardening.h"
 #include "../../core/settings.h"
 #include "../../core/wallet.h"
-#include "../../qr/encoder.h"
+#include "../../qr/seedqr.h"
 #include "../../ui/assets/icons.h"
 #include "../../ui/dialog.h"
 #include "../../ui/oneshot.h"
@@ -13,6 +13,7 @@
 #include "../../utils/session_cleanup.h"
 #include "descriptor_loader.h"
 #include <lvgl.h>
+#include <stdio.h>
 #include <string.h>
 
 #define LOADING_DELAY_MS 1000
@@ -27,14 +28,14 @@ static void loading_timer_cb(lv_timer_t *timer) {
   (void)timer;
   wallet_network_t net = settings_get_network();
   if (key_load_from_mnemonic(mnemonic_content, NULL,
-                             net == WALLET_NETWORK_TESTNET)) {
+                             net != WALLET_NETWORK_MAINNET)) {
     if (!wallet_init(net)) {
       dialog_show_error_timeout("Failed to initialize wallet", return_callback,
                                 0);
       return;
     }
     secp_blind_refresh();
-    registry_init(net == WALLET_NETWORK_TESTNET);
+    registry_init();
     if (success_callback)
       success_callback();
     descriptor_loader_show_rejected_notice();
@@ -125,24 +126,33 @@ void key_confirmation_page_create(lv_obj_t *parent, void (*return_cb)(void),
   create_ui(fingerprint_hex);
 }
 
-void key_confirmation_page_show(void) {
-  if (key_confirmation_screen)
-    lv_obj_clear_flag(key_confirmation_screen, LV_OBJ_FLAG_HIDDEN);
-}
-
-void key_confirmation_page_hide(void) {
-  if (key_confirmation_screen)
-    lv_obj_add_flag(key_confirmation_screen, LV_OBJ_FLAG_HIDDEN);
-}
+void key_confirmation_page_show(void) { ui_show(key_confirmation_screen); }
 
 void key_confirmation_page_destroy(void) {
   session_cleanup_unregister(key_confirmation_page_destroy);
   ui_oneshot_cancel(&loading_timer);
   SECURE_FREE_STRING(mnemonic_content);
-  if (key_confirmation_screen) {
-    lv_obj_del(key_confirmation_screen);
-    key_confirmation_screen = NULL;
-  }
+  ui_delete_obj(&key_confirmation_screen);
   return_callback = NULL;
   success_callback = NULL;
+}
+
+void key_confirmation_show_replace_dialog(const char *new_fp,
+                                          dialog_confirm_callback_t callback,
+                                          void *user_data) {
+  char current_fp[9];
+  if (!key_get_fingerprint_hex(current_fp))
+    strcpy(current_fp, "????????");
+
+  lv_color32_t c = lv_color_to_32(highlight_color(), LV_OPA_COVER);
+  uint32_t highlight = (c.red << 16) | (c.green << 8) | c.blue;
+
+  char msg[256];
+  snprintf(msg, sizeof(msg),
+           "Replace current key?\n\n" ICON_FINGERPRINT " %s\n" LV_SYMBOL_DOWN
+           "\n#%06X " ICON_FINGERPRINT " %s#\n\n"
+           "Passphrase and unregistered descriptors will be discarded.",
+           current_fp, (unsigned)highlight, new_fp);
+
+  dialog_show_confirm(msg, callback, user_data, DIALOG_STYLE_FULLSCREEN);
 }

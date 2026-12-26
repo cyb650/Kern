@@ -2,12 +2,13 @@
 #include "../utils/secure_mem.h"
 #include "bip138_backup.h"
 #include "bip32_path.h"
-#include "descriptor_checksum.h"
+#include "descriptor_type.h"
 #include "descriptor_validator.h"
 #include "key.h"
 #include "psbt_internal.h"
 #include "wallet.h"
 #include <esp_log.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wally_address.h>
@@ -77,10 +78,7 @@ bool registry_deregister_at(size_t idx) {
   if (idx >= registry_len || !registry_entries[idx].persisted)
     return false;
   registry_entry_t *entry = &registry_entries[idx];
-  char filename[64];
-  storage_descriptor_filename(entry->loc, entry->id, STORAGE_DESCRIPTOR_BIP138,
-                              filename, sizeof(filename));
-  esp_err_t err = storage_delete_descriptor(entry->loc, filename);
+  esp_err_t err = storage_delete_descriptor(entry->loc, entry->filename);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "De-registering '%s' failed (%d)", entry->id, err);
     return false;
@@ -128,6 +126,50 @@ static bool scan_validate(const char *descriptor_str,
   return result == VALIDATION_SUCCESS;
 }
 
+/* The file id a registration is stored under: the hex of the first bytes of
+ * a MAC of the alias under the loaded seed, so any alias fits a SPIFFS name
+ * and each seed has its own file for an alias. */
+static bool alias_file_id(const char *alias,
+                          char out[REGISTRY_ALIAS_FILE_ID_LEN + 1]) {
+  uint8_t mac[32];
+  if (!bip138_backup_alias_mac(alias, mac))
+    return false;
+  for (size_t i = 0; i < REGISTRY_ALIAS_FILE_ID_LEN / 2; i++)
+    snprintf(out + 2 * i, 3, "%02x", mac[i]);
+  return true;
+}
+
+/* A loaded registration may sit in a file named another way, by a firmware
+ * before this naming. A name whose file cannot be named counts as taken. */
+bool registry_name_registered(const char *name) {
+  char file_id[REGISTRY_ALIAS_FILE_ID_LEN + 1];
+  const registry_entry_t *entry = registry_find_by_id(name);
+  return (entry && entry->persisted) || !alias_file_id(name, file_id) ||
+         storage_descriptor_exists(STORAGE_FLASH, file_id,
+                                   STORAGE_DESCRIPTOR_BIP138);
+}
+
+bool registry_unregister(const char *alias) {
+  for (size_t i = 0; i < registry_len; i++) {
+    if (strncmp(registry_entries[i].id, alias, REGISTRY_ID_MAX_LEN) == 0)
+      return registry_entries[i].persisted ? registry_deregister_at(i)
+                                           : registry_remove_at(i);
+  }
+  return false;
+}
+
+/* The id of a backup: the alias it holds, else its filename for a backup
+ * written before aliases were stored */
+static bool backup_id(const char *fname, const char *alias, char *id,
+                      size_t id_size) {
+  if (!alias)
+    return descriptor_id_from_filename(fname, id, id_size);
+  if (strlen(alias) >= id_size)
+    return false;
+  strcpy(id, alias);
+  return true;
+}
+
 /* Registers every flash backup that this device wrote for the loaded key
  * (valid approval mark) and that still passes keyed validation. Backups
  * without a mark, plaintext and KEF files stay explicit imports. Each backup
@@ -138,9 +180,10 @@ static void registry_init_scan(void) {
   if (storage_list_descriptors(STORAGE_FLASH, &files, &count) != ESP_OK)
     return;
   bip138_backup_hold_approval_key();
-  for (int i = 0; i < count && registry_len < REGISTRY_MAX_ENTRIES; i++) {
+  for (int i = 0; i < count; i++) {
     const char *fname = files[i];
-    if (storage_descriptor_format(fname) != STORAGE_DESCRIPTOR_BIP138)
+    if (storage_descriptor_format(fname) != STORAGE_DESCRIPTOR_BIP138 ||
+        registry_len >= REGISTRY_MAX_ENTRIES)
       continue;
     uint8_t *data = NULL;
     size_t data_len = 0;
@@ -150,43 +193,43 @@ static void registry_init_scan(void) {
     char *desc_str = NULL;
     struct wally_descriptor *desc = NULL;
     int key_index = -1;
+    char *alias = NULL;
     char id[REGISTRY_ID_MAX_LEN];
-    char existing[REGISTRY_ID_MAX_LEN];
     bool approved = false;
-    if (!bip138_backup_decrypt_any_hinted(data, data_len, &desc_str,
+    if (!bip138_backup_decrypt_any_hinted(data, data_len, &desc_str, &alias,
                                           &approved)) {
       ESP_LOGI(TAG, "Skipping '%s': not addressed to the loaded key", fname);
     } else if (!approved) {
       ESP_LOGI(TAG, "Skipping '%s': not registered on this device", fname);
     } else if (!scan_validate(desc_str, &desc, &key_index)) {
       ESP_LOGW(TAG, "Skipping '%s': failed validation", fname);
-    } else if (!descriptor_id_from_filename(fname, id, sizeof(id))) {
-      ESP_LOGW(TAG, "Skipping '%s': unexpected filename", fname);
-    } else if (registry_session_has_duplicate_scripts(desc, existing,
-                                                      sizeof(existing))) {
-      ESP_LOGI(TAG, "Skipping '%s': same descriptor as '%s'", fname, existing);
+    } else if (!backup_id(fname, alias, id, sizeof(id))) {
+      ESP_LOGW(TAG, "Skipping '%s': unexpected filename or alias", fname);
     } else if (registry_find_by_id(id)) {
       ESP_LOGW(TAG, "Skipping '%s': id '%s' already registered", fname, id);
     } else {
       bool added = registry_add_parsed(id, desc, (size_t)key_index,
                                        STORAGE_FLASH, false);
       desc = NULL; /* owned by the registry, or freed on failure */
-      if (added)
-        registry_entries[registry_len - 1].persisted = true;
-      else
+      if (added) {
+        registry_entry_t *e = &registry_entries[registry_len - 1];
+        e->persisted = true;
+        snprintf(e->filename, sizeof(e->filename), "%s", fname);
+      } else {
         ESP_LOGW(TAG, "Skipping stored descriptor '%s': failed to register",
                  id);
+      }
     }
     wally_descriptor_free(desc);
     SECURE_FREE_STRING(desc_str);
+    free(alias);
     free(data);
   }
   bip138_backup_release_approval_key();
   storage_free_file_list(files, count);
 }
 
-void registry_init(bool is_testnet) {
-  (void)is_testnet;
+void registry_init(void) {
   registry_clear();
   registry_rejected = 0;
   registry_init_scan();
@@ -195,21 +238,20 @@ void registry_init(bool is_testnet) {
 
 registry_wrapper_t
 registry_descriptor_wrapper(const struct wally_descriptor *desc) {
-  char *canon = NULL;
-  registry_wrapper_t wrapper = REGISTRY_WRAP_NONE;
-  if (desc &&
-      wally_descriptor_canonicalize(desc, WALLY_MS_CANONICAL_NO_CHECKSUM,
-                                    &canon) == WALLY_OK &&
-      canon) {
-    if (strncmp(canon, "sh(wsh(", 7) == 0)
-      wrapper = REGISTRY_WRAP_SH_WSH;
-    else if (strncmp(canon, "wsh(", 4) == 0)
-      wrapper = REGISTRY_WRAP_WSH;
-    else if (strncmp(canon, "sh(", 3) == 0)
-      wrapper = REGISTRY_WRAP_SH;
+  descriptor_type_t type = DESCRIPTOR_TYPE_OTHER;
+  if (!descriptor_type_get(desc, &type))
+    return REGISTRY_WRAP_NONE;
+  switch (type) {
+  case DESCRIPTOR_TYPE_SH_WSH:
+    return REGISTRY_WRAP_SH_WSH;
+  case DESCRIPTOR_TYPE_WSH:
+    return REGISTRY_WRAP_WSH;
+  case DESCRIPTOR_TYPE_SH:
+  case DESCRIPTOR_TYPE_SH_WPKH:
+    return REGISTRY_WRAP_SH;
+  default:
+    return REGISTRY_WRAP_NONE;
   }
-  wally_free_string(canon);
-  return wrapper;
 }
 
 uint32_t registry_wrapper_depth(registry_wrapper_t wrapper) {
@@ -276,23 +318,11 @@ bool registry_session_has_duplicate_scripts(const struct wally_descriptor *desc,
   return false;
 }
 
-bool registry_session_has_duplicate(const char *descriptor_str, char *out_id,
-                                    size_t out_id_size) {
-  if (out_id && out_id_size > 0)
-    out_id[0] = '\0';
-  if (!descriptor_str)
-    return false;
-  uint32_t net = wallet_wally_network();
-  struct wally_descriptor *desc = NULL;
-  if (wallet_descriptor_parse(descriptor_str, NULL, net, &desc) != WALLY_OK &&
-      wallet_descriptor_parse(descriptor_str, NULL,
-                              wallet_wally_other_network(net),
-                              &desc) != WALLY_OK)
-    return false;
-  bool found =
-      registry_session_has_duplicate_scripts(desc, out_id, out_id_size);
-  wally_descriptor_free(desc);
-  return found;
+bool registry_entry_is_descriptor(const registry_entry_t *entry,
+                                  const struct wally_descriptor *desc) {
+  uint8_t id[32];
+  return entry->has_script_id && desc && script_id(desc, id) &&
+         memcmp(id, entry->script_id, sizeof(id)) == 0;
 }
 
 /* Whether `tail` is `key`'s child path expanded at `multi_index`, taking the
@@ -345,6 +375,38 @@ static bool own_key_matches(const registry_own_key_t *key, uint32_t multi_index,
                               depth - key->origin_path_len, child_num);
 }
 
+void registry_prefer(const char *id) {
+  for (size_t i = 0; i < registry_len; i++) {
+    if (strncmp(registry_entries[i].id, id, REGISTRY_ID_MAX_LEN) == 0)
+      registry_entries[i].preferred = true;
+  }
+}
+
+void registry_clear_preferred(void) {
+  for (size_t i = 0; i < registry_len; i++)
+    registry_entries[i].preferred = false;
+}
+
+/* The entry at `pos` in match order: the preferred entries, then the others,
+ * both in registry order. NULL past the last entry. */
+static registry_entry_t *match_order_entry(size_t pos) {
+  size_t preferred = 0;
+  for (size_t i = 0; i < registry_len; i++) {
+    if (registry_entries[i].preferred)
+      preferred++;
+  }
+  bool want_preferred = pos < preferred;
+  size_t skip = want_preferred ? pos : pos - preferred;
+  for (size_t i = 0; i < registry_len; i++) {
+    if (registry_entries[i].preferred != want_preferred)
+      continue;
+    if (skip == 0)
+      return &registry_entries[i];
+    skip--;
+  }
+  return NULL;
+}
+
 registry_entry_t *registry_match_keypath(const uint8_t *keypath,
                                          size_t keypath_len,
                                          registry_match_cursor_t *cursor,
@@ -358,9 +420,8 @@ registry_entry_t *registry_match_keypath(const uint8_t *keypath,
                                MAX_KEYPATH_TOTAL_DEPTH))
     return NULL;
 
-  for (; cursor->entry < registry_len;
-       cursor->entry++, cursor->multi_index = 0) {
-    registry_entry_t *e = &registry_entries[cursor->entry];
+  for (registry_entry_t *e = match_order_entry(cursor->entry); e;
+       e = match_order_entry(++cursor->entry), cursor->multi_index = 0) {
     uint32_t groups = e->num_paths > 1 ? (uint32_t)e->num_paths : 1;
     for (; cursor->multi_index < groups; cursor->multi_index++) {
       for (size_t k = 0; k < e->num_own_keys; k++) {
@@ -454,23 +515,6 @@ bool registry_add_parsed(const char *id, struct wally_descriptor *desc,
       key_index >= num_keys)
     goto fail;
 
-  char *path_str = NULL;
-  uint32_t origin_path[MAX_KEYPATH_ORIGIN_DEPTH];
-  size_t origin_path_len = 0;
-  if (wally_descriptor_get_key_origin_path_str(desc, (uint32_t)key_index,
-                                               &path_str) != WALLY_OK ||
-      !path_str) {
-    ESP_LOGE(TAG, "failed to get origin path for key %zu", key_index);
-    goto fail;
-  }
-  bool path_ok = bip32_path_parse(path_str, origin_path, &origin_path_len,
-                                  MAX_KEYPATH_ORIGIN_DEPTH);
-  wally_free_string(path_str);
-  if (!path_ok) {
-    ESP_LOGE(TAG, "failed to parse origin path for key %zu", key_index);
-    goto fail;
-  }
-
   uint32_t num_paths = 0;
   if (wally_descriptor_get_num_paths(desc, &num_paths) != WALLY_OK)
     goto fail;
@@ -482,8 +526,6 @@ bool registry_add_parsed(const char *id, struct wally_descriptor *desc,
   e->desc = desc;
   e->my_key_index = key_index;
   e->num_paths = (size_t)num_paths;
-  e->origin_path_len = origin_path_len;
-  memcpy(e->origin_path, origin_path, origin_path_len * sizeof(uint32_t));
   e->wrapper = registry_descriptor_wrapper(desc);
   collect_own_keys(e, wallet_fp, num_keys);
   set_script_id(e);
@@ -508,48 +550,6 @@ fail:
   return false;
 }
 
-bool registry_add_from_string(const char *id, const char *descriptor_str,
-                              storage_location_t loc, bool persist) {
-  if (!id || !descriptor_str)
-    return false;
-  if (descriptor_text_has_uppercase_hardened(descriptor_str)) {
-    ESP_LOGE(TAG, "descriptor uses 'H' hardened marker (not accepted)");
-    return false;
-  }
-  if (registry_len >= REGISTRY_MAX_ENTRIES) {
-    ESP_LOGE(TAG, "registry full (%d entries)", REGISTRY_MAX_ENTRIES);
-    return false;
-  }
-
-  /* Wallet's network only. Wrong-network descriptors are skipped on
-   * boot scan; the validator blocks them on the user load path. */
-  struct wally_descriptor *desc = NULL;
-  int ret = wallet_descriptor_parse(descriptor_str, NULL,
-                                    wallet_wally_network(), &desc);
-  if (ret != WALLY_OK) {
-    ESP_LOGE(TAG, "failed to parse descriptor: %d", ret);
-    return false;
-  }
-
-  unsigned char wallet_fp[BIP32_KEY_FINGERPRINT_LEN];
-  uint32_t num_keys = 0;
-  if (!key_get_fingerprint(wallet_fp) ||
-      wally_descriptor_get_num_keys(desc, &num_keys) != WALLY_OK) {
-    wally_descriptor_free(desc);
-    return false;
-  }
-  for (uint32_t i = 0; i < num_keys; i++) {
-    unsigned char kfp[BIP32_KEY_FINGERPRINT_LEN];
-    if (wally_descriptor_get_key_origin_fingerprint(
-            desc, i, kfp, BIP32_KEY_FINGERPRINT_LEN) == WALLY_OK &&
-        memcmp(wallet_fp, kfp, BIP32_KEY_FINGERPRINT_LEN) == 0)
-      return registry_add_parsed(id, desc, i, loc, persist);
-  }
-  ESP_LOGW(TAG, "wallet fingerprint not found in descriptor '%s'", id);
-  wally_descriptor_free(desc);
-  return false;
-}
-
 bool registry_persist(const char *id, const char *name) {
   const storage_location_t loc = STORAGE_FLASH;
   if (!id || !name || name[0] == '\0')
@@ -563,20 +563,17 @@ bool registry_persist(const char *id, const char *name) {
     return false;
   if (strncmp(id, name, REGISTRY_ID_MAX_LEN) != 0 && registry_find_by_id(name))
     return false;
-  /* Another seed's backup may sit under this name without being loaded. */
-  if (storage_descriptor_exists(loc, name, STORAGE_DESCRIPTOR_BIP138))
+  /* A registration of this key may hold the name without being loaded. */
+  char file_id[REGISTRY_ALIAS_FILE_ID_LEN + 1];
+  if (registry_name_registered(name) || !alias_file_id(name, file_id))
     return false;
 
-  char *descriptor_str = NULL;
-  if (wally_descriptor_canonicalize(e->desc, 0, &descriptor_str) != WALLY_OK)
-    return false;
   uint8_t *blob = NULL;
   size_t blob_len = 0;
-  bool ok = bip138_backup_encrypt(descriptor_str, &blob, &blob_len) &&
-            storage_save_descriptor(loc, name, blob, blob_len,
+  bool ok = bip138_backup_encrypt_parsed(e->desc, name, &blob, &blob_len) &&
+            storage_save_descriptor(loc, file_id, blob, blob_len,
                                     STORAGE_DESCRIPTOR_BIP138) == ESP_OK;
   free(blob);
-  wally_free_string(descriptor_str);
   if (!ok) {
     ESP_LOGE(TAG, "registering '%s' failed", name);
     return false;
@@ -587,34 +584,34 @@ bool registry_persist(const char *id, const char *name) {
   e->label[REGISTRY_LABEL_MAX_LEN - 1] = '\0';
   e->loc = loc;
   e->persisted = true;
+  storage_descriptor_filename(loc, file_id, STORAGE_DESCRIPTOR_BIP138,
+                              e->filename, sizeof(e->filename));
   return true;
 }
 
-bool registry_add_watch_only(const char *id, const char *descriptor_str,
-                             wallet_network_t network) {
-  if (!id || !descriptor_str)
-    return false;
-  if (descriptor_text_has_uppercase_hardened(descriptor_str)) {
-    ESP_LOGE(TAG, "descriptor uses 'H' hardened marker (not accepted)");
-    return false;
-  }
-  if (registry_len >= REGISTRY_MAX_ENTRIES) {
-    ESP_LOGE(TAG, "registry full (%d entries)", REGISTRY_MAX_ENTRIES);
-    return false;
-  }
-
-  struct wally_descriptor *desc = NULL;
-  if (wallet_descriptor_parse(descriptor_str, NULL,
-                              wallet_wally_network_of(network),
-                              &desc) != WALLY_OK) {
-    ESP_LOGE(TAG, "failed to parse watch-only descriptor");
-    return false;
-  }
-
-  uint32_t num_paths = 0;
-  if (wally_descriptor_get_num_paths(desc, &num_paths) != WALLY_OK) {
+bool registry_persist_or_add_parsed(const char *id,
+                                    struct wally_descriptor *desc,
+                                    size_t key_index, storage_location_t loc) {
+  if (!id || !desc) {
     wally_descriptor_free(desc);
     return false;
+  }
+
+  const registry_entry_t *entry = registry_find_by_id(id);
+  if (!entry)
+    return registry_add_parsed(id, desc, key_index, loc, true);
+  bool same = registry_entry_is_descriptor(entry, desc);
+  wally_descriptor_free(desc);
+  return same && (entry->persisted || registry_persist(id, id));
+}
+
+bool registry_add_watch_only(const char *id, struct wally_descriptor *desc) {
+  uint32_t num_paths = 0;
+  if (!id || wally_descriptor_get_num_paths(desc, &num_paths) != WALLY_OK)
+    goto fail;
+  if (registry_len >= REGISTRY_MAX_ENTRIES) {
+    ESP_LOGE(TAG, "registry full (%d entries)", REGISTRY_MAX_ENTRIES);
+    goto fail;
   }
 
   registry_entry_t *e = &registry_entries[registry_len];
@@ -624,11 +621,14 @@ bool registry_add_watch_only(const char *id, const char *descriptor_str,
   e->desc = desc;
   e->my_key_index = SIZE_MAX; // no key in watch-only mode
   e->num_paths = (size_t)num_paths;
-  e->origin_path_len = 0;
   e->wrapper = registry_descriptor_wrapper(desc);
   set_script_id(e);
   registry_len++;
 
   ESP_LOGI(TAG, "added watch-only '%s' (%zu entries total)", id, registry_len);
   return true;
+
+fail:
+  wally_descriptor_free(desc);
+  return false;
 }

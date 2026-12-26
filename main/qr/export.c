@@ -1,8 +1,8 @@
 #include "export.h"
-#include "../../components/bbqr/src/bbqr.h"
-#include "../../components/cUR/src/types/psbt.h"
-#include "../../components/cUR/src/ur_encoder.h"
+#include "bbqr.h"
 #include "parser.h"
+#include "types/psbt.h"
+#include "ur_encoder.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,6 +114,21 @@ qr_export_t *qr_export_create(int format, const char *content, size_t density) {
 fail:
   qr_export_free(export);
   return NULL;
+}
+
+qr_export_t *qr_export_from_bbqr(BBQrParts *parts) {
+  if (!parts || parts->count <= 0 || !parts->parts) {
+    bbqr_parts_free(parts);
+    return NULL;
+  }
+  qr_export_t *export = calloc(1, sizeof(*export));
+  if (!export) {
+    bbqr_parts_free(parts);
+    return NULL;
+  }
+  export->bbqr = parts;
+  export->count = (size_t)parts->count;
+  return export;
 }
 
 size_t qr_export_part_count(const qr_export_t *export) { return export->count; }

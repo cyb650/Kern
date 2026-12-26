@@ -6,8 +6,8 @@
 #include "../../ui/dropdown_page.h"
 #include "../../ui/input_helpers.h"
 #include "../../ui/menu.h"
+#include "../../ui/session.h"
 #include "../../ui/theme_widgets.h"
-#include "../../utils/session.h"
 #include "../../utils/session_cleanup.h"
 #include "../settings/firmware_update.h"
 #include "../settings/self_test_page.h"
@@ -17,8 +17,6 @@
 
 // -- Top-level settings menu --
 static ui_menu_t *settings_menu = NULL;
-static lv_obj_t *settings_screen = NULL;
-static void (*return_callback)(void) = NULL;
 
 // -- Brightness detail page --
 static lv_obj_t *brightness_screen = NULL;
@@ -76,10 +74,7 @@ static void show_brightness_page(void) {
 }
 
 static void destroy_brightness_page(void) {
-  if (brightness_screen) {
-    lv_obj_del(brightness_screen);
-    brightness_screen = NULL;
-  }
+  ui_delete_obj(&brightness_screen);
   brightness_slider = NULL;
   brightness_label = NULL;
 }
@@ -117,10 +112,7 @@ static void show_screensaver_page(void) {
 }
 
 static void destroy_screensaver_page(void) {
-  if (screensaver_screen) {
-    lv_obj_delete(screensaver_screen);
-    screensaver_screen = NULL;
-  }
+  ui_delete_obj(&screensaver_screen);
 }
 
 // ── Security submenu ──
@@ -168,11 +160,6 @@ static void brightness_cb(void) { show_brightness_page(); }
 
 static void screensaver_cb(void) { show_screensaver_page(); }
 
-static void settings_back_cb(void) {
-  if (return_callback)
-    return_callback();
-}
-
 // ── Public lifecycle ──
 
 void login_settings_page_create(lv_obj_t *parent, void (*return_cb)(void)) {
@@ -184,9 +171,7 @@ void login_settings_page_create(lv_obj_t *parent, void (*return_cb)(void)) {
   brightness_slider = NULL;
   brightness_label = NULL;
   screensaver_screen = NULL;
-  return_callback = return_cb;
-  settings_screen = theme_create_page_container(parent);
-  settings_menu = ui_menu_create(settings_screen, "Settings", settings_back_cb);
+  settings_menu = ui_menu_create(parent, "Settings", return_cb);
   ui_menu_add_entry(settings_menu, "Security", security_cb);
   ui_menu_add_entry(settings_menu, "Screen Brightness", brightness_cb);
   ui_menu_add_entry(settings_menu, "Screensaver", screensaver_cb);
@@ -194,15 +179,9 @@ void login_settings_page_create(lv_obj_t *parent, void (*return_cb)(void)) {
   ui_menu_add_entry(settings_menu, "Self Test", self_test_cb);
 }
 
-void login_settings_page_show(void) {
-  if (settings_menu)
-    ui_menu_show(settings_menu);
-}
+void login_settings_page_show(void) { ui_menu_show(settings_menu); }
 
-void login_settings_page_hide(void) {
-  if (settings_menu)
-    ui_menu_hide(settings_menu);
-}
+void login_settings_page_hide(void) { ui_menu_hide(settings_menu); }
 
 void login_settings_page_destroy(void) {
   session_cleanup_unregister(login_settings_page_destroy);
@@ -214,9 +193,4 @@ void login_settings_page_destroy(void) {
     ui_menu_destroy(settings_menu);
     settings_menu = NULL;
   }
-  if (settings_screen) {
-    lv_obj_del(settings_screen);
-    settings_screen = NULL;
-  }
-  return_callback = NULL;
 }

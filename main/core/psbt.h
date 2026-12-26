@@ -135,13 +135,10 @@ typedef struct {
 psbt_input_amount_t psbt_get_input_amount(const struct wally_psbt *psbt,
                                           size_t index);
 
-// Same, across every input.
+// Same, across every input. Each one's resolved value goes to values[i] when
+// `values` is not NULL. Hashes every previous transaction.
 void psbt_audit_input_amounts(const struct wally_psbt *psbt,
-                              psbt_amount_audit_t *out);
-// Same, also writing each input's resolved value to values[i] (one per
-// input).
-void psbt_audit_input_values(const struct wally_psbt *psbt,
-                             psbt_amount_audit_t *out, uint64_t *values);
+                              psbt_amount_audit_t *out, uint64_t *values);
 
 // True when every input's amount is backed by its previous transaction, i.e.
 // the displayed fee is arithmetic on verified numbers.
@@ -175,14 +172,6 @@ psbt_fee_is_trusted_for_signing(const struct wally_psbt *psbt,
 // True when input i is spent with a taproot (BIP341) signature.
 KERN_WARN_UNUSED_RESULT bool
 psbt_input_is_taproot(const struct wally_psbt *psbt, size_t i);
-
-// Get input value in satoshis
-uint64_t psbt_get_input_value(const struct wally_psbt *psbt, size_t index);
-
-// Sum of every output's value. False when the transaction cannot be read or
-// an amount is out of range, in which case nothing about the fee is knowable.
-KERN_WARN_UNUSED_RESULT bool
-psbt_total_output_value(const struct wally_psbt *psbt, uint64_t *out);
 
 // The transaction under review, for either PSBT version. v0 carries it as a
 // global field; v2 spreads the same information across per-input and
@@ -270,20 +259,13 @@ typedef struct {
 // ours, from another multipath group of the same policy say, that signed
 // nothing; they are not in `signed_ok`.
 //
-// `bad_keypath` counts taproot key-path signatures discarded because they do
-// not verify against the output key being spent: libwally tweaks the key from
-// the PSBT's TAP_INTERNAL_KEY and TAP_MERKLE_ROOT, which a coordinator can get
-// wrong.
-//
-// `blocked` counts inputs the policy refused that libwally signed anyway
-// because they name a key used elsewhere in the transaction, and whose
-// signature was therefore discarded. A PSBT arranged that way is not something
-// an honest coordinator produces.
+// `blocked` counts inputs the policy refused that list a key another input is
+// signed with, and so could have collected a signature from it. None is made.
+// A PSBT arranged that way is not something an honest coordinator produces.
 typedef struct {
   size_t attempted;
   size_t signed_ok;
   size_t missing_keys;
-  size_t bad_keypath;
   size_t blocked;
 } psbt_sign_result_t;
 
@@ -298,13 +280,12 @@ KERN_WARN_UNUSED_RESULT size_t psbt_sign(struct wally_psbt *psbt,
                                          psbt_sign_policy_t policy,
                                          psbt_sign_result_t *result);
 
-// Create a trimmed PSBT containing only signatures and minimal validation data,
-// in the version it came in
-// Returns new PSBT on success (caller must free), NULL on failure
-// Previous transactions are left out, though they are most of a PSBT's size:
-// they prove the amounts to the signer, and the coordinator that merges this
-// reply still holds the ones it sent.
-KERN_WARN_UNUSED_RESULT struct wally_psbt *
-psbt_trim(const struct wally_psbt *psbt);
+// Trim a signed PSBT in place to the transaction, its signatures and what
+// finalizing it takes, in the version it came in. It cannot fail.
+// Previous transactions are left out wherever a witness_utxo describes the
+// output spent, though they are most of a PSBT's size: they prove the amounts
+// to the signer, and the coordinator that merges this reply still holds the
+// ones it sent.
+void psbt_trim(struct wally_psbt *psbt);
 
 #endif // PSBT_H

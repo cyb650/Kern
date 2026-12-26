@@ -166,15 +166,7 @@ void self_test_page_create(lv_obj_t *parent, void (*return_cb)(void)) {
   start_run();
 }
 
-void self_test_page_show(void) {
-  if (screen)
-    lv_obj_clear_flag(screen, LV_OBJ_FLAG_HIDDEN);
-}
-
-void self_test_page_hide(void) {
-  if (screen)
-    lv_obj_add_flag(screen, LV_OBJ_FLAG_HIDDEN);
-}
+void self_test_page_show(void) { ui_show(screen); }
 
 void self_test_page_destroy(void) {
   session_cleanup_unregister(self_test_page_destroy);
@@ -187,10 +179,7 @@ void self_test_page_destroy(void) {
     lv_timer_del(poll_timer);
     poll_timer = NULL;
   }
-  if (screen) {
-    lv_obj_del(screen);
-    screen = NULL;
-  }
+  ui_delete_obj(&screen);
   body = NULL;
   status_label = NULL;
   return_callback = NULL;

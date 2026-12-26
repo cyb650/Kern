@@ -213,33 +213,24 @@ void ui_keyboard_set_ok_enabled(ui_keyboard_t *kb, bool enabled) {
 void ui_keyboard_show(ui_keyboard_t *kb) {
   if (!kb)
     return;
-  if (kb->title_label)
-    lv_obj_clear_flag(kb->title_label, LV_OBJ_FLAG_HIDDEN);
-  if (kb->input_label)
-    lv_obj_clear_flag(kb->input_label, LV_OBJ_FLAG_HIDDEN);
-  if (kb->btnmatrix)
-    lv_obj_clear_flag(kb->btnmatrix, LV_OBJ_FLAG_HIDDEN);
+  ui_show(kb->title_label);
+  ui_show(kb->input_label);
+  ui_show(kb->btnmatrix);
 }
 
 void ui_keyboard_hide(ui_keyboard_t *kb) {
   if (!kb)
     return;
-  if (kb->title_label)
-    lv_obj_add_flag(kb->title_label, LV_OBJ_FLAG_HIDDEN);
-  if (kb->input_label)
-    lv_obj_add_flag(kb->input_label, LV_OBJ_FLAG_HIDDEN);
-  if (kb->btnmatrix)
-    lv_obj_add_flag(kb->btnmatrix, LV_OBJ_FLAG_HIDDEN);
+  ui_hide(kb->title_label);
+  ui_hide(kb->input_label);
+  ui_hide(kb->btnmatrix);
 }
 
 void ui_keyboard_destroy(ui_keyboard_t *kb) {
   if (!kb)
     return;
-  if (kb->btnmatrix)
-    lv_obj_del(kb->btnmatrix);
-  if (kb->input_label)
-    lv_obj_del(kb->input_label);
-  if (kb->title_label)
-    lv_obj_del(kb->title_label);
+  ui_delete_obj(&kb->btnmatrix);
+  ui_delete_obj(&kb->input_label);
+  ui_delete_obj(&kb->title_label);
   free(kb);
 }

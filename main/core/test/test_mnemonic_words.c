@@ -162,6 +162,111 @@ static void test_valid_last_words_agree(void) {
   PASS();
 }
 
+/* The keypad offers exactly the letters that lead to a valid last word, and
+ * the count is not cut at the menu size. */
+static void test_last_word_prefix_filters(void) {
+  TEST("last word filters: letters, matches and count agree with the valid "
+       "words");
+
+  static const int counts[] = {12, 24};
+  bool above_menu_size = false;
+  for (size_t c = 0; c < sizeof(counts) / sizeof(counts[0]); c++) {
+    char words[24][16];
+    char mnemonic[24 * 16];
+    repeat(mnemonic, sizeof(mnemonic), "zoo", counts[c] - 1, "zoo");
+    fill_words(words, mnemonic);
+    bip39_filter_clear_last_word_cache();
+    const char *valid[128];
+    int n = bip39_filter_get_valid_last_words(words, counts[c], valid, 128);
+    if (bip39_filter_count_last_word_matches(words, counts[c], NULL, 0) != n) {
+      FAIL("an empty prefix should count every valid last word");
+      return;
+    }
+
+    uint32_t mask =
+        bip39_filter_get_valid_letters_for_last_word(words, counts[c], NULL, 0);
+    for (int letter = 0; letter < 26; letter++) {
+      char prefix[2] = {(char)('a' + letter), '\0'};
+      int want = 0;
+      for (int i = 0; i < n; i++)
+        want += valid[i][0] == prefix[0];
+      const char *matches[BIP39_MAX_FILTERED_WORDS];
+      int listed = bip39_filter_last_word_by_prefix(
+          words, counts[c], prefix, 1, matches, BIP39_MAX_FILTERED_WORDS);
+      above_menu_size = above_menu_size || want > BIP39_MAX_FILTERED_WORDS;
+      if (((mask >> letter) & 1) != (want > 0) ||
+          bip39_filter_count_last_word_matches(words, counts[c], prefix, 1) !=
+              want ||
+          listed != (want < BIP39_MAX_FILTERED_WORDS
+                         ? want
+                         : BIP39_MAX_FILTERED_WORDS)) {
+        printf("(%d words, '%s') ", counts[c], prefix);
+        FAIL("wrong letter, match list or count");
+        return;
+      }
+    }
+  }
+  if (!above_menu_size)
+    FAIL("no prefix had more matches than the menu holds");
+  else
+    PASS();
+}
+
+/* Full-wordlist prefix filters: empty prefix, valid next letters, exact matches
+ * and full-length words where no further letter extends the prefix. */
+static void test_wordlist_prefix_filters(void) {
+  TEST("wordlist filters: letters, matches and count agree across prefixes");
+
+  const char *matches[BIP39_MAX_FILTERED_WORDS];
+  if (bip39_filter_count_matches(NULL, 0) != BIP39_WORDLIST_SIZE ||
+      bip39_filter_by_prefix(NULL, 0, matches, BIP39_MAX_FILTERED_WORDS) != 0) {
+    FAIL("empty prefix behavior mismatch");
+    return;
+  }
+
+  uint32_t root_mask = bip39_filter_get_valid_letters(NULL, 0);
+  for (int letter = 0; letter < 26; letter++) {
+    char p[2] = {(char)('a' + letter), '\0'};
+    int n = bip39_filter_count_matches(p, 1);
+    if (((root_mask >> letter) & 1u) != (n > 0)) {
+      FAIL("root letter mask disagrees with single-letter counts");
+      return;
+    }
+  }
+
+  /* "aba" matches only "abandon"; next valid letter is 'n' only. */
+  uint32_t aba_mask = bip39_filter_get_valid_letters("aba", 3);
+  int aba_count = bip39_filter_count_matches("aba", 3);
+  int aba_listed =
+      bip39_filter_by_prefix("aba", 3, matches, BIP39_MAX_FILTERED_WORDS);
+  if (aba_mask != (1u << ('n' - 'a')) || aba_count != 1 || aba_listed != 1 ||
+      strcmp(matches[0], "abandon") != 0) {
+    FAIL("prefix 'aba' should match only 'abandon'");
+    return;
+  }
+
+  /* "abstract" is an 8-letter word with no longer extension. */
+  if (bip39_filter_get_valid_letters("abstract", 8) != 0 ||
+      bip39_filter_get_valid_letters("abstractx", 9) != 0 ||
+      bip39_filter_count_matches("abstract", 8) != 1) {
+    FAIL("max-length word prefix mismatch");
+    return;
+  }
+
+  /* "ab" has > 1 match and next letters must match counts for "ab?". */
+  uint32_t ab_mask = bip39_filter_get_valid_letters("ab", 2);
+  for (int letter = 0; letter < 26; letter++) {
+    char p[4] = {'a', 'b', (char)('a' + letter), '\0'};
+    int n = bip39_filter_count_matches(p, 3);
+    if (((ab_mask >> letter) & 1u) != (n > 0)) {
+      FAIL("'ab' letter mask disagrees with 'ab?' counts");
+      return;
+    }
+  }
+
+  PASS();
+}
+
 /* Expected mnemonics from Python's hashlib and an independent BIP39 encoder. */
 static void test_dice_mnemonic(void) {
   TEST("dice_mnemonic_from_rolls: SHA-256 of the digits as BIP39 entropy");
@@ -225,6 +330,8 @@ int main(void) {
   test_complete_last_word();
   test_complete_last_word_refuses();
   test_valid_last_words_agree();
+  test_last_word_prefix_filters();
+  test_wordlist_prefix_filters();
   test_dice_mnemonic();
 
   printf("\n=== Results: %d passed, %d failed ===\n", tests_passed,

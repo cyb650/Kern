@@ -54,26 +54,11 @@ static const char *dice_map[] = {
     "1", "2", "3", "\n", "4", "5", "6", "\n", LV_SYMBOL_BACKSPACE, "Done", ""};
 
 static void cleanup_ui(void) {
-  if (back_btn) {
-    lv_obj_del(back_btn);
-    back_btn = NULL;
-  }
-  if (dice_btnmatrix) {
-    lv_obj_del(dice_btnmatrix);
-    dice_btnmatrix = NULL;
-  }
-  if (title_label) {
-    lv_obj_del(title_label);
-    title_label = NULL;
-  }
-  if (truncate_label) {
-    lv_obj_del(truncate_label);
-    truncate_label = NULL;
-  }
-  if (rolls_label) {
-    lv_obj_del(rolls_label);
-    rolls_label = NULL;
-  }
+  ui_delete_obj(&back_btn);
+  ui_delete_obj(&dice_btnmatrix);
+  ui_delete_obj(&title_label);
+  ui_delete_obj(&truncate_label);
+  ui_delete_obj(&rolls_label);
 }
 
 static void create_word_count_menu(void) {
@@ -145,8 +130,7 @@ static void update_display(void) {
 
   if (rolls_count == 0) {
     lv_label_set_text(rolls_label, "_");
-    if (truncate_label)
-      lv_obj_add_flag(truncate_label, LV_OBJ_FLAG_HIDDEN);
+    ui_hide(truncate_label);
   } else {
     char display[MAX_ROLLS + 2];
     snprintf(display, sizeof(display), "%s_", rolls_string);
@@ -357,24 +341,15 @@ void dice_rolls_page_create(lv_obj_t *parent, void (*return_cb)(void)) {
   create_word_count_menu();
 }
 
-void dice_rolls_page_show(void) {
-  if (dice_rolls_screen)
-    lv_obj_clear_flag(dice_rolls_screen, LV_OBJ_FLAG_HIDDEN);
-}
+void dice_rolls_page_show(void) { ui_show(dice_rolls_screen); }
 
-void dice_rolls_page_hide(void) {
-  if (dice_rolls_screen)
-    lv_obj_add_flag(dice_rolls_screen, LV_OBJ_FLAG_HIDDEN);
-}
+void dice_rolls_page_hide(void) { ui_hide(dice_rolls_screen); }
 
 void dice_rolls_page_destroy(void) {
   session_cleanup_unregister(dice_rolls_page_destroy);
   cleanup_ui();
 
-  if (dice_rolls_screen) {
-    lv_obj_del(dice_rolls_screen);
-    dice_rolls_screen = NULL;
-  }
+  ui_delete_obj(&dice_rolls_screen);
 
   secure_memzero(rolls_string, sizeof(rolls_string));
   rolls_count = 0;

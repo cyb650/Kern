@@ -3,18 +3,21 @@
 
 #include "login_scan.h"
 #include "../../core/kef.h"
+#include "../../core/payload_classify.h"
 #include "../../core/registry.h"
 #include "../../core/wallet.h"
-#include "../../qr/encoder.h"
-#include "../../qr/scanner.h"
+#include "../../qr/seedqr.h"
 #include "../../ui/dialog.h"
 #include "../../utils/secure_mem.h"
 #include "../../utils/session_cleanup.h"
+#include "../bip_flow/bip_flow.h"
 #include "../home/addresses.h"
 #include "../home/home.h"
 #include "../shared/descriptor_loader.h"
 #include "../shared/kef_decrypt_page.h"
 #include "../shared/key_confirmation.h"
+#include "../shared/qr_scanner.h"
+#include <bip377.h>
 #include <lvgl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,20 +96,36 @@ static void show_psbt_needs_key(void) {
                    unidentified_dismissed_cb, NULL, DIALOG_STYLE_OVERLAY);
 }
 
-static bool is_psbt_content(const char *content, size_t len) {
-  if (!content)
-    return false;
-  if (len >= 6 && strncmp(content, "cHNidP", 6) == 0)
-    return true;
-  if (len >= 5 && memcmp(content, "psbt\xff", 5) == 0)
-    return true;
-  return false;
+// The request's message type, 0 when it does not decode
+static uint8_t bip_request_type(const uint8_t *content, size_t len) {
+  bip377_header header;
+  if (!bip377_request_header(content, len, &header) ||
+      bip377_request_decode(content, len, NULL, 0, NULL, NULL) != BIP377_OK)
+    return 0;
+  return header.message_type;
 }
 
-static void wo_validation_cb(descriptor_validation_result_t result,
+static void show_bip_request_needs_key(uint8_t type) {
+  dialog_show_info(type == BIP377_MESSAGE_GET_KEYS ? "Key request detected"
+                                                   : "Wallet request detected",
+                   "Load a seed first to export xpubs or respond to wallet "
+                   "requests.",
+                   unidentified_dismissed_cb, NULL, DIALOG_STYLE_OVERLAY);
+}
+
+// Get Info and a request that does not decode are answered without a seed;
+// every other request needs one
+static void handle_bip_request(const uint8_t *content, size_t len) {
+  uint8_t type = bip_request_type(content, len);
+  if (type == 0 || type == BIP377_MESSAGE_GET_INFO)
+    bip_flow_start(lv_screen_active(), content, len, finish_to_login);
+  else
+    show_bip_request_needs_key(type);
+}
+static void wo_validation_cb(const descriptor_validation_outcome_t *outcome,
                              void *user_data) {
   (void)user_data;
-  if (result == VALIDATION_SUCCESS) {
+  if (outcome->result == VALIDATION_SUCCESS) {
     addresses_page_set_descriptor_only(registry_count() - 1);
     addresses_page_create(lv_screen_active(), wo_return_from_addresses_cb);
     addresses_page_show();
@@ -114,13 +133,13 @@ static void wo_validation_cb(descriptor_validation_result_t result,
   }
 
   wallet_clear_watch_only();
-  if (result == VALIDATION_PARSE_ERROR) {
+  if (outcome->result == VALIDATION_PARSE_ERROR) {
     // Not a descriptor either: fall back to showing the raw content.
     show_unidentified();
     return;
   }
-  if (result != VALIDATION_USER_DECLINED)
-    descriptor_loader_show_error(result);
+  if (outcome->result != VALIDATION_USER_DECLINED)
+    descriptor_loader_show_error(outcome);
   finish_to_login();
 }
 
@@ -158,6 +177,7 @@ static bool try_mnemonic(const char *content, size_t len) {
 
 static void on_scan_done(void) {
   size_t len = 0;
+  bool scanned = qr_scanner_has_completed_result();
   char *content = qr_scanner_get_completed_content_with_len(&len);
   // UR type and descriptor candidate (UR crypto-output/account + plain text)
   // must be read while the scanner state is still valid.
@@ -165,7 +185,8 @@ static void on_scan_done(void) {
   bool has_ur = qr_scanner_get_ur_result(&ur_type, NULL, NULL);
   bool psbt_scanned =
       (has_ur && ur_type && strcmp(ur_type, "crypto-psbt") == 0) ||
-      is_psbt_content(content, len);
+      payload_looks_like_psbt((const uint8_t *)content, len);
+  bool bip_request_scanned = bip_flow_can_handle((const uint8_t *)content, len);
   char *desc_candidate = descriptor_extract_from_scanner();
 
   qr_scanner_page_hide();
@@ -180,8 +201,18 @@ static void on_scan_done(void) {
     return;
   }
 
+  if (bip_request_scanned) {
+    free(desc_candidate);
+    handle_bip_request((const uint8_t *)content, len);
+    return;
+  }
+
   if (!content && !desc_candidate) {
-    finish_to_login();
+    if (scanned)
+      dialog_show_error_timeout("Could not read the QR code", finish_to_login,
+                                0);
+    else
+      finish_to_login();
     return;
   }
 

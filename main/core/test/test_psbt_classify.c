@@ -24,6 +24,7 @@
 #include "core/registry.h"
 #include "core/storage.h"
 #include "core/wallet.h"
+#include "descriptor_helpers.h"
 
 /* --- Storage stubs (registry.c persist=false path never calls these) --- */
 esp_err_t storage_save_descriptor(storage_location_t loc, const char *id,
@@ -142,8 +143,18 @@ static void test_whitelist_claim(const char *name, ss_script_type_t script,
   claim.whitelist.chain = 0;
   claim.whitelist.index = 0;
 
+  char path[32];
+  snprintf(path, sizeof(path), "m/%u'/0'/0'/0/0", (unsigned)purpose);
+  struct ext_key *derived = NULL;
+  if (!key_get_derived_key(path, &derived)) {
+    FAIL("key derivation failed");
+    return;
+  }
+
   expected_scripts_t out = {0};
-  if (!claim_regenerate(&claim, false, &out)) {
+  bool regenerated = claim_regenerate(&claim, derived->pub_key, &out);
+  bip32_key_free(derived);
+  if (!regenerated) {
     FAIL("claim_regenerate returned false");
     return;
   }
@@ -155,7 +166,8 @@ static void test_whitelist_claim(const char *name, ss_script_type_t script,
     FAIL("spk bytes mismatch");
     return;
   }
-  if (expect_redeem && out.redeem_len != SS_P2SH_P2WPKH_REDEEM_LEN) {
+  if (expect_redeem &&
+      out.redeem_len != SCRIPT_TEMPLATE_P2SH_P2WPKH_REDEEM_LEN) {
     FAIL("wrong redeem_len for P2SH-P2WPKH");
     return;
   }
@@ -400,8 +412,31 @@ static void test_psbt_classify_fixture_a_p2sh_p2wpkh(void) {
   }
 
   input_ownership_t r = psbt_classify_input(psbt, 0, false);
+
+  /* A redeem script that is altered, a byte short or missing is not the one
+   * the scriptPubKey commits to. */
+  bool bad_accepted = false;
+  redeem[5] ^= 0xff;
+  int ret = wally_psbt_set_input_redeem_script(psbt, 0, redeem, redeem_len);
+  bad_accepted |= psbt_classify_input(psbt, 0, false).ownership ==
+                  PSBT_OWNERSHIP_OWNED_SAFE;
+  redeem[5] ^= 0xff;
+  ret |= wally_psbt_set_input_redeem_script(psbt, 0, redeem, redeem_len - 1);
+  bad_accepted |= psbt_classify_input(psbt, 0, false).ownership ==
+                  PSBT_OWNERSHIP_OWNED_SAFE;
+  ret |= wally_psbt_set_input_redeem_script(psbt, 0, NULL, 0);
+  bad_accepted |= psbt_classify_input(psbt, 0, false).ownership ==
+                  PSBT_OWNERSHIP_OWNED_SAFE;
   wally_psbt_free(psbt);
 
+  if (ret != WALLY_OK) {
+    FAIL("set a bad redeem_script");
+    return;
+  }
+  if (bad_accepted) {
+    FAIL("accepted a wrong redeem script");
+    return;
+  }
   if (r.ownership != PSBT_OWNERSHIP_OWNED_SAFE) {
     FAIL("expected OWNED_SAFE");
     return;
@@ -943,7 +978,7 @@ static void test_psbt_classify_adv_mixed_script(void) {
 
   /* Attack: declare a whitelist-shaped path (84') but supply a P2PKH
    * UTXO derived from the same pubkey. The whitelist match fails
-   * (script-type mismatch on regenerate), but derive_matches_spk tries
+   * (script-type mismatch on regenerate), but the fallback tries
    * all four standard shapes and finds P2PKH(pubkey) matches → falls
    * through to OWNED_UNSAFE. Locks in: this shape is gated by
    * permissive_signing, never auto-OWNED_SAFE. */
@@ -995,7 +1030,7 @@ static void test_psbt_classify_adv_registry_depth_mismatch(void) {
   /* Register a 4-deep origin (48'/0'/0'/2') multisig descriptor, then
    * supply a keypath whose total depth equals the origin (no tail) —
    * registry_match_keypath requires exactly origin+2 components, so it
-   * must reject. fp matches but derive_matches_spk over the WSH spk
+   * must reject. fp matches but our key at that path against the WSH spk
    * does not match any of the four singlesig shapes → EXPECTED_OWNED. */
   registry_clear();
   if (!registry_add_from_string("u",
@@ -1225,6 +1260,16 @@ static void set_witness_value(struct wally_psbt *psbt, uint64_t satoshi) {
   wally_tx_output_free(utxo);
 }
 
+/* libwally's setters and parser refuse a previous transaction that does not
+ * hash to the prevout. Kern's own checks must hold without them, so a forged
+ * one goes straight into the input. */
+static void set_unchecked_utxo(struct wally_psbt *psbt, size_t index,
+                               const struct wally_tx *prev) {
+  wally_tx_free(psbt->inputs[index].utxo);
+  psbt->inputs[index].utxo = NULL;
+  wally_tx_clone_alloc(prev, 0, &psbt->inputs[index].utxo);
+}
+
 static void test_amount_missing(void) {
   TEST("psbt_get_input_amount: no utxo data -> MISSING");
 
@@ -1311,7 +1356,7 @@ static void test_amount_fabricated_prev_tx(void) {
                          0xffffffff, NULL, 0, NULL, 0);
   wally_tx_add_raw_output(forged, 1000, REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH),
                           0);
-  wally_psbt_set_input_utxo(psbt, 0, forged);
+  set_unchecked_utxo(psbt, 0, forged);
 
   psbt_input_amount_t a = psbt_get_input_amount(psbt, 0);
   if (a.status != PSBT_AMOUNT_INVALID)
@@ -1363,7 +1408,7 @@ static void test_amount_audit_mixed(void) {
   wally_psbt_set_input_utxo(psbt, 0, prev);
 
   psbt_amount_audit_t audit;
-  psbt_audit_input_amounts(psbt, &audit);
+  psbt_audit_input_amounts(psbt, &audit, NULL);
   if (!psbt_amounts_are_proven(&audit)) {
     FAIL("single proven input not reported as proven");
     wally_psbt_free(psbt);
@@ -1394,7 +1439,7 @@ static void test_amount_audit_mixed(void) {
   wally_psbt_set_input_witness_utxo(two, 1, utxo);
   wally_tx_output_free(utxo);
 
-  psbt_audit_input_amounts(two, &audit);
+  psbt_audit_input_amounts(two, &audit, NULL);
   if (audit.num_inputs != 2 || audit.proven != 1 || audit.asserted != 1)
     FAIL("wrong audit counts");
   else if (psbt_amounts_are_proven(&audit))
@@ -1422,14 +1467,14 @@ static void test_fee_trust_by_input_count(void) {
   }
 
   psbt_amount_audit_t audit;
-  psbt_audit_input_amounts(psbt, &audit);
+  psbt_audit_input_amounts(psbt, &audit, NULL);
   if (psbt_fee_is_trusted(&audit)) {
     FAIL("single missing input trusted");
     goto done;
   }
 
   set_witness_value(psbt, 100000);
-  psbt_audit_input_amounts(psbt, &audit);
+  psbt_audit_input_amounts(psbt, &audit, NULL);
   if (audit.asserted != 1 || !psbt_fee_is_trusted(&audit)) {
     FAIL("single asserted input not trusted");
     goto done;
@@ -1455,7 +1500,7 @@ static void test_fee_trust_by_input_count(void) {
   wally_psbt_set_input_witness_utxo(two, 1, utxo);
   wally_tx_output_free(utxo);
 
-  psbt_audit_input_amounts(two, &audit);
+  psbt_audit_input_amounts(two, &audit, NULL);
   if (audit.asserted != 2 || psbt_fee_is_trusted(&audit)) {
     FAIL("two asserted inputs trusted");
     wally_psbt_free(two);
@@ -1463,7 +1508,7 @@ static void test_fee_trust_by_input_count(void) {
   }
 
   wally_psbt_set_input_utxo(two, 0, prev);
-  psbt_audit_input_amounts(two, &audit);
+  psbt_audit_input_amounts(two, &audit, NULL);
   if (audit.proven != 1 || psbt_fee_is_trusted(&audit)) {
     FAIL("one proven of two trusted");
     wally_psbt_free(two);
@@ -1473,7 +1518,7 @@ static void test_fee_trust_by_input_count(void) {
 
   wally_psbt_set_input_utxo(psbt, 0, prev);
   set_witness_value(psbt, 1000);
-  psbt_audit_input_amounts(psbt, &audit);
+  psbt_audit_input_amounts(psbt, &audit, NULL);
   if (audit.invalid != 1 || psbt_fee_is_trusted(&audit))
     FAIL("single invalid input trusted");
   else
@@ -1507,7 +1552,7 @@ static void test_fee_trust_taproot_signing(void) {
     FAIL("fixture");
     return;
   }
-  psbt_audit_input_amounts(psbt, &audit);
+  psbt_audit_input_amounts(psbt, &audit, NULL);
   if (psbt_fee_is_trusted(&audit))
     FAIL("count-based trust should still refuse two asserted inputs");
   else if (!psbt_fee_is_trusted_for_signing(psbt, &audit, both))
@@ -1524,7 +1569,7 @@ static void test_fee_trust_taproot_signing(void) {
     FAIL("fixture");
     return;
   }
-  psbt_audit_input_amounts(psbt, &audit);
+  psbt_audit_input_amounts(psbt, &audit, NULL);
   if (psbt_fee_is_trusted_for_signing(psbt, &audit, both))
     FAIL("a BIP143 signature commits to its own amount only");
   else if (!psbt_fee_is_trusted_for_signing(psbt, &audit, first))
@@ -1534,7 +1579,7 @@ static void test_fee_trust_taproot_signing(void) {
 
   TEST("fee trust: a taproot input next to a missing amount");
   wally_psbt_input_set_witness_utxo(&psbt->inputs[1], NULL);
-  psbt_audit_input_amounts(psbt, &audit);
+  psbt_audit_input_amounts(psbt, &audit, NULL);
   if (audit.missing != 1 || audit.first_missing != 1 ||
       psbt_fee_is_trusted_for_signing(psbt, &audit, first))
     FAIL("a missing amount is never trusted");
@@ -1765,45 +1810,6 @@ static void test_dust_threshold(void) {
     PASS();
 }
 
-static void test_total_output_value(void) {
-  TEST("psbt_total_output_value: sums outputs at either PSBT version");
-
-  struct wally_tx *tx = NULL;
-  if (wally_tx_init_alloc(2, 0, 1, 2, &tx) != WALLY_OK) {
-    FAIL("tx_init_alloc");
-    return;
-  }
-  uint8_t txid[32] = {0xaa};
-  wally_tx_add_raw_input(tx, txid, sizeof(txid), 0, 0xffffffff, NULL, 0, NULL,
-                         0);
-  wally_tx_add_raw_output(tx, 90000, REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH), 0);
-  wally_tx_add_raw_output(tx, 5000, REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH), 0);
-
-  struct wally_psbt *psbt = NULL;
-  int ret = wally_psbt_from_tx(tx, 0, 0, &psbt);
-  wally_tx_free(tx);
-  if (ret != WALLY_OK) {
-    FAIL("psbt_from_tx");
-    return;
-  }
-
-  uint64_t total = 0;
-  if (!psbt_total_output_value(psbt, &total))
-    FAIL("should read a v0 transaction");
-  else if (total != 95000)
-    FAIL("wrong v0 total");
-  else if (wally_psbt_set_version(psbt, 0, WALLY_PSBT_VERSION_2) != WALLY_OK)
-    FAIL("could not convert the fixture to v2");
-  else if (!psbt_total_output_value(psbt, &total))
-    FAIL("should read a v2 PSBT too");
-  else if (total != 95000)
-    FAIL("v2 total should match v0");
-  else
-    PASS();
-
-  wally_psbt_free(psbt);
-}
-
 /* An OWNED_SAFE single-sig fixture: p2wpkh input on the whitelisted BIP84
  * path, so the signing policy clears it with no opt-in. */
 static struct wally_psbt *make_safe_psbt(void) {
@@ -1987,8 +1993,9 @@ static void test_registry_change_index_cap(void) {
   const registry_entry_t *e = registry_find_by_id("t");
   bool built = false;
 
-  TEST("psbt_classify_output: registry change at /1/199 -> OWNED_SAFE");
-  output_ownership_t r = classify_registry_output(e, 1, 199, &built);
+  TEST("psbt_classify_output: registry change at /1/999 -> OWNED_SAFE");
+  output_ownership_t r =
+      classify_registry_output(e, 1, SS_MAX_OUT_ADDR_INDEX - 1, &built);
   if (!built)
     FAIL("fixture");
   else if (r.ownership != PSBT_OWNERSHIP_OWNED_SAFE ||
@@ -1997,7 +2004,7 @@ static void test_registry_change_index_cap(void) {
   else
     PASS();
 
-  TEST("psbt_classify_output: registry change at /1/200 -> OWNED_UNSAFE");
+  TEST("psbt_classify_output: registry change at /1/1000 -> OWNED_UNSAFE");
   r = classify_registry_output(e, 1, SS_MAX_OUT_ADDR_INDEX, &built);
   char path[80];
   if (!built)
@@ -2006,7 +2013,7 @@ static void test_registry_change_index_cap(void) {
     FAIL("expected OWNED_UNSAFE");
   else if (!psbt_format_keypath(r.raw_keypath, r.raw_keypath_len, path,
                                 sizeof(path)) ||
-           strcmp(path, "m/48'/0'/0'/2'/1/200") != 0)
+           strcmp(path, "m/48'/0'/0'/2'/1/1000") != 0)
     FAIL("raw keypath should name the capped path");
   else
     PASS();
@@ -2063,6 +2070,15 @@ static struct wally_psbt *psbt_roundtrip(struct wally_psbt *psbt,
   free(bytes);
   wally_psbt_free(psbt);
   return out;
+}
+
+/* psbt_trim() works in place: the tests trim a copy to compare it with. */
+static struct wally_psbt *trimmed_copy(const struct wally_psbt *psbt) {
+  struct wally_psbt *copy = NULL;
+  if (wally_psbt_clone_alloc(psbt, 0, &copy) != WALLY_OK)
+    return NULL;
+  psbt_trim(copy);
+  return copy;
 }
 
 /* One input per descriptor, each on its own prevout, funded with the
@@ -2180,12 +2196,13 @@ static void test_tr_bip86_input_owned(void) {
 }
 
 /* Two inputs on the same key; input 1 claims another seed's fingerprint, so
- * the policy refuses it, but wally_psbt_sign() would key-path sign it too. */
+ * the policy refuses it, but its key origin names the key input 0 signs with.
+ */
 static void test_tr_keypath_denied_input(void) {
   for (size_t v = 0; v < 2; v++) {
     char name[96];
     snprintf(name, sizeof(name),
-             "taproot v%u: key-path sig on a denied input is discarded",
+             "taproot v%u: a denied input gets no key-path sig",
              (unsigned)PSBT_VERSIONS[v]);
     TEST(name);
     const char *descs[] = {TR_BIP86_OURS, TR_BIP86_FOREIGN};
@@ -2208,7 +2225,7 @@ static void test_tr_keypath_denied_input(void) {
 
     if (PSBT_VERSIONS[v] == WALLY_PSBT_VERSION_0) {
       TEST("taproot v0: psbt_trim keeps the TAP_KEY_SIG");
-      struct wally_psbt *trimmed = psbt_trim(psbt);
+      struct wally_psbt *trimmed = trimmed_copy(psbt);
       if (!trimmed)
         FAIL("psbt_trim");
       else if (tap_key_sig_len(trimmed, 0) != 64 ||
@@ -2278,7 +2295,7 @@ static void test_tr_script_path_denied_input(void) {
   for (size_t v = 0; v < 2; v++) {
     char name[96];
     snprintf(name, sizeof(name),
-             "taproot v%u: script-path sig on a denied input is discarded",
+             "taproot v%u: a denied input gets no script-path sig",
              (unsigned)PSBT_VERSIONS[v]);
     TEST(name);
     const char *descs[] = {TR_LEAF_OURS, TR_LEAF_FOREIGN};
@@ -2325,8 +2342,9 @@ static bool sign_one(struct wally_psbt *psbt, psbt_sign_result_t *res) {
   return psbt_sign(psbt, false, policy, res) > 0;
 }
 
-/* libwally tweaks the key-path key from the PSBT's own taproot fields: a
- * signature made for another key must not be counted or exported. */
+/* The key-path key is tweaked from the PSBT's own taproot fields. libwally
+ * signs only when that reaches the output key being spent, so wrong fields
+ * leave the key path unsigned. */
 static void test_tr_key_path_verified(void) {
   for (size_t v = 0; v < 2; v++) {
     char name[96];
@@ -2341,27 +2359,25 @@ static void test_tr_key_path_verified(void) {
     struct wally_psbt *psbt = make_tr_psbt(bip86, 1, 0, 0, PSBT_VERSIONS[v]);
     if (!psbt || !sign_one(psbt, &res))
       FAIL("signing failed");
-    else if (res.signed_ok != 1 || res.bad_keypath != 0 ||
-             tap_key_sig_len(psbt, 0) != 64)
+    else if (res.signed_ok != 1 || tap_key_sig_len(psbt, 0) != 64)
       FAIL("expected one valid key-path signature");
     else
       PASS();
     wally_psbt_free(psbt);
 
     snprintf(name, sizeof(name),
-             "key path v%u: BIP86 with a stray merkle root is dropped",
+             "key path v%u: BIP86 with a stray merkle root is not signed",
              (unsigned)PSBT_VERSIONS[v]);
     TEST(name);
     psbt = make_tr_psbt(bip86, 1, 0, 0, PSBT_VERSIONS[v]);
     if (psbt)
       wally_map_add_integer(&psbt->inputs[0].psbt_fields, TAP_MERKLE_ROOT_FIELD,
                             junk, sizeof(junk));
-    res.bad_keypath = 0;
     if (!psbt)
       FAIL("fixture");
-    else if (sign_one(psbt, &res), res.bad_keypath != 1 || res.signed_ok != 0 ||
-                                       tap_key_sig_len(psbt, 0) != 0)
-      FAIL("expected the signature dropped and nothing signed");
+    else if (sign_one(psbt, &res),
+             res.signed_ok != 0 || tap_key_sig_len(psbt, 0) != 0)
+      FAIL("expected no key-path signature and nothing signed");
     else
       PASS();
     wally_psbt_free(psbt);
@@ -2383,8 +2399,8 @@ static void test_tr_key_path_verified(void) {
   TEST("key path: tr(ours,tree) with its merkle root signs");
   const char *tree[] = {TR_OURS_WITH_TREE};
   struct wally_psbt *psbt = make_tr_psbt(tree, 1, 0, 0, WALLY_PSBT_VERSION_0);
-  if (!psbt || !sign_one(psbt, &res) || res.bad_keypath != 0 ||
-      res.signed_ok != 1 || tap_key_sig_len(psbt, 0) != 64)
+  if (!psbt || !sign_one(psbt, &res) || res.signed_ok != 1 ||
+      tap_key_sig_len(psbt, 0) != 64)
     FAIL("expected one valid key-path signature");
   else
     PASS();
@@ -2395,12 +2411,10 @@ static void test_tr_key_path_verified(void) {
   if (psbt)
     wally_map_remove_integer(&psbt->inputs[0].psbt_fields,
                              TAP_MERKLE_ROOT_FIELD);
-  res.bad_keypath = 0;
   if (!psbt)
     FAIL("fixture");
-  else if (sign_one(psbt, &res),
-           res.bad_keypath != 1 || tap_key_sig_len(psbt, 0) != 0)
-    FAIL("expected the signature dropped");
+  else if (sign_one(psbt, &res), tap_key_sig_len(psbt, 0) != 0)
+    FAIL("expected no key-path signature");
   else
     PASS();
   wally_psbt_free(psbt);
@@ -2415,13 +2429,11 @@ static void test_tr_key_path_verified(void) {
     wally_map_add_integer(&psbt->inputs[0].psbt_fields, TAP_MERKLE_ROOT_FIELD,
                           bogus, sizeof(bogus));
   }
-  res.bad_keypath = 0;
   if (!psbt)
     FAIL("fixture");
-  else if (sign_one(psbt, &res), res.bad_keypath != 1 ||
-                                     tap_key_sig_len(psbt, 0) != 0 ||
-                                     res.signed_ok != 0)
-    FAIL("expected the signature dropped and nothing signed");
+  else if (sign_one(psbt, &res),
+           tap_key_sig_len(psbt, 0) != 0 || res.signed_ok != 0)
+    FAIL("expected no key-path signature and nothing signed");
   else
     PASS();
   wally_psbt_free(psbt);
@@ -2433,7 +2445,6 @@ static void test_tr_key_path_verified(void) {
     wally_psbt_set_input_taproot_internal_key(psbt, 0, NULL, 0);
     wally_map_clear(&psbt->inputs[0].taproot_leaf_hashes);
   }
-  res.bad_keypath = 0;
   if (!psbt)
     FAIL("fixture");
   else if (sign_one(psbt, &res),
@@ -2446,8 +2457,8 @@ static void test_tr_key_path_verified(void) {
   TEST("key path: internal and leaf key both sign");
   const char *both_ok[] = {TR_OURS_INTERNAL_AND_LEAF};
   psbt = make_tr_psbt(both_ok, 1, 0, 0, WALLY_PSBT_VERSION_0);
-  if (!psbt || !sign_one(psbt, &res) || res.bad_keypath != 0 ||
-      res.signed_ok != 1 || tap_key_sig_len(psbt, 0) != 64 ||
+  if (!psbt || !sign_one(psbt, &res) || res.signed_ok != 1 ||
+      tap_key_sig_len(psbt, 0) != 64 ||
       psbt->inputs[0].taproot_leaf_signatures.num_items != 1)
     FAIL("expected a key-path and a leaf signature");
   else
@@ -2460,26 +2471,28 @@ static void test_tr_key_path_verified(void) {
   if (psbt)
     wally_map_remove_integer(&psbt->inputs[0].psbt_fields,
                              TAP_MERKLE_ROOT_FIELD);
-  res.bad_keypath = 0;
   if (!psbt)
     FAIL("fixture");
   else if (sign_one(psbt, &res),
-           res.bad_keypath != 1 || tap_key_sig_len(psbt, 0) != 0 ||
+           tap_key_sig_len(psbt, 0) != 0 ||
                psbt->inputs[0].taproot_leaf_signatures.num_items != 1)
-    FAIL("expected the key-path signature dropped and the leaf one kept");
+    FAIL("expected no key-path signature and the leaf one kept");
   else
     PASS();
   wally_psbt_free(psbt);
   registry_clear();
 }
 
-/* Out of memory once signing is done: restoring a denied input must not need
- * an allocation, or our signature stays on it while the UI says it was
- * discarded. */
+/* Out of memory once signing is done: giving the inputs their key origins back
+ * must not need an allocation, or the exported PSBT loses them. */
 static bool fail_mallocs;
 static bool fail_after_signing;
+/* Allocations to let through before a single one fails; -1 for none. */
+static int fail_malloc_at = -1;
 void *__real_malloc(size_t size);
 void *__wrap_malloc(size_t size) {
+  if (fail_malloc_at >= 0 && fail_malloc_at-- == 0)
+    return NULL;
   return fail_mallocs ? NULL : __real_malloc(size);
 }
 int __real_wally_psbt_signing_cache_disable(struct wally_psbt *psbt);
@@ -2542,6 +2555,9 @@ static void test_restore_without_memory(void) {
       if (res.blocked != 1 || ours_left ||
           psbt->inputs[1].signatures.num_items != 1)
         FAIL("our signature leaked onto the denied input");
+      else if (psbt->inputs[0].keypaths.num_items != 1 ||
+               psbt->inputs[1].keypaths.num_items != 1)
+        FAIL("an input lost its key origin");
       else
         PASS();
     }
@@ -2565,6 +2581,9 @@ static void test_restore_without_memory(void) {
                  psbt, 1, &internal_len) != WALLY_OK ||
              internal_len != EC_XONLY_PUBLIC_KEY_LEN)
       FAIL("the denied input lost its internal key");
+    else if (psbt->inputs[0].taproot_leaf_paths.num_items != 1 ||
+             psbt->inputs[1].taproot_leaf_paths.num_items != 1)
+      FAIL("an input lost its key origin");
     else
       PASS();
   }
@@ -2647,7 +2666,8 @@ static void test_known_answer_signatures(void) {
 }
 
 /* What the coordinator needs back from a taproot spend survives the trim, in
- * both PSBT versions: key-path and script-path signatures alike. */
+ * both PSBT versions: key-path and script-path signatures alike, and the leaf
+ * script a script-path one is spent with. */
 static void test_trim_keeps_taproot_signatures(void) {
   psbt_sign_policy_t policy = {0};
   registry_clear();
@@ -2664,9 +2684,9 @@ static void test_trim_keeps_taproot_signatures(void) {
     struct wally_psbt *sp = make_tr_psbt(leaf, 1, 0, 0, PSBT_VERSIONS[v]);
     struct wally_psbt *kp_trim = NULL, *sp_trim = NULL;
     if (kp && psbt_sign(kp, false, policy, NULL) == 1)
-      kp_trim = psbt_trim(kp);
+      kp_trim = trimmed_copy(kp);
     if (sp && psbt_sign(sp, false, policy, NULL) == 1)
-      sp_trim = psbt_trim(sp);
+      sp_trim = trimmed_copy(sp);
 
     snprintf(name, sizeof(name), "trim v%u: TAP_KEY_SIG survives",
              (unsigned)PSBT_VERSIONS[v]);
@@ -2681,10 +2701,10 @@ static void test_trim_keeps_taproot_signatures(void) {
              (unsigned)PSBT_VERSIONS[v]);
     TEST(name);
     if (sp_trim && sp_trim->inputs[0].taproot_leaf_signatures.num_items == 1 &&
-        sp_trim->inputs[0].taproot_leaf_scripts.num_items == 0)
+        sp_trim->inputs[0].taproot_leaf_scripts.num_items == 1)
       PASS();
     else
-      FAIL("script-path signature lost, or leaf scripts kept");
+      FAIL("script-path signature or its leaf script lost");
 
     wally_psbt_free(kp_trim);
     wally_psbt_free(sp_trim);
@@ -3206,11 +3226,9 @@ static struct wally_psbt *make_reused_address_psbt(void) {
   return psbt;
 }
 
-/* Regression: one wally_psbt_sign() call signs every input naming the key it
- * was handed, so signing input 0 also signs input 1 when both sit on the same
- * address. Counting per call saw input 1 gain nothing on its own turn and
- * reported it unsigned, warning the user that a fully signed PSBT was
- * incomplete. */
+/* Regression: signing input 0 used to sign input 1 as well when both sit on the
+ * same address. Input 1 then gained nothing on its own turn and was reported
+ * unsigned, warning the user that a fully signed PSBT was incomplete. */
 static void test_sign_counts_reused_address(void) {
   TEST("psbt_sign: both inputs on a reused address count as signed");
 
@@ -3231,7 +3249,7 @@ static void test_sign_counts_reused_address(void) {
   if (!added)
     FAIL("the signing pass did nothing");
   else if (!sigs0 || !sigs1)
-    FAIL("libwally should have signed both inputs on the shared address");
+    FAIL("both inputs on the shared address should be signed");
   else if (result.attempted != 2)
     FAIL("both inputs should have been attempted");
   else if (result.signed_ok != 2)
@@ -3325,7 +3343,7 @@ static void test_tx_alloc_rejects_bad_amount(void) {
 }
 
 /* The previous transactions are what a PSBT weighs, and the coordinator that
- * sent them needs none of them back. */
+ * sent them needs none back for an input that has its witness_utxo. */
 static void test_trim_leaves_out_previous_transactions(void) {
   TEST("psbt_trim: previous transactions are not sent back");
 
@@ -3339,7 +3357,7 @@ static void test_trim_leaves_out_previous_transactions(void) {
   wally_psbt_set_input_utxo(psbt, 0, prev);
   set_witness_value(psbt, 100000);
 
-  struct wally_psbt *trimmed = psbt_trim(psbt);
+  struct wally_psbt *trimmed = trimmed_copy(psbt);
   struct wally_tx *utxo = NULL;
   struct wally_tx_output *witness_utxo = NULL;
   size_t full_len = 0, trimmed_len = 0, prev_len = 0;
@@ -3369,12 +3387,8 @@ static void test_trim_leaves_out_previous_transactions(void) {
   wally_tx_free(prev);
 }
 
-/* A v2 PSBT cannot be rebuilt from a transaction, so a copy is trimmed in
- * place. It must stay v2, keep the flags the signer set and every signature,
- * and still describe the same transaction, or the coordinator cannot merge it.
- */
-/* A v0 PSBT is trimmed like a v2 one, on a copy: every signature, final
- * field and witness_utxo survives, whatever its sighash byte. */
+/* A v0 PSBT is trimmed like a v2 one: every signature, final field and
+ * witness_utxo survives, whatever its sighash byte. */
 static void test_trim_v0_keeps_signatures(void) {
   TEST("psbt_trim v0: signatures, final fields and witness_utxo survive");
   struct ext_key *ours = NULL, *cosigner = NULL;
@@ -3400,7 +3414,7 @@ static void test_trim_v0_keeps_signatures(void) {
     goto done;
   }
   /* Added after signing, which would refuse its txid: trim drops it. */
-  wally_psbt_set_input_utxo(psbt, 0, prev);
+  set_unchecked_utxo(psbt, 0, prev);
   uint8_t hash[32] = {2}, sig[EC_SIGNATURE_LEN];
   uint8_t der[EC_SIGNATURE_DER_MAX_LEN + 1];
   size_t der_len = 0;
@@ -3429,7 +3443,7 @@ static void test_trim_v0_keeps_signatures(void) {
 
   size_t full_len = 0, trimmed_len = 0, written = 0, version = 0;
   unsigned char *bytes = NULL;
-  if (!(trimmed = psbt_trim(psbt)) ||
+  if (!(trimmed = trimmed_copy(psbt)) ||
       wally_psbt_get_length(psbt, 0, &full_len) != WALLY_OK ||
       wally_psbt_get_length(trimmed, 0, &trimmed_len) != WALLY_OK ||
       !(bytes = malloc(trimmed_len)) ||
@@ -3478,6 +3492,9 @@ done:
   bip32_key_free(cosigner);
 }
 
+/* A v2 PSBT cannot be rebuilt from a transaction, so it is trimmed as it is.
+ * It must stay v2, keep the flags the signer set and every signature, and
+ * still describe the same transaction, or the coordinator cannot merge it. */
 static void test_trim_psbt_v2_in_place(void) {
   TEST("psbt_trim: a v2 PSBT is trimmed in place");
 
@@ -3520,7 +3537,7 @@ static void test_trim_psbt_v2_in_place(void) {
   size_t added = psbt_sign(psbt, false, policy, NULL);
   wally_psbt_set_tx_modifiable_flags(psbt, WALLY_PSBT_TXMOD_INPUTS);
 
-  struct wally_psbt *trimmed = psbt_trim(psbt);
+  struct wally_psbt *trimmed = trimmed_copy(psbt);
   struct wally_psbt *reparsed = NULL;
   char *base64 = NULL;
   uint8_t id[32] = {0}, trimmed_id[32] = {1};
@@ -3571,6 +3588,350 @@ static void test_trim_psbt_v2_in_place(void) {
   wally_psbt_free(trimmed);
   wally_psbt_free(psbt);
   wally_tx_free(prev);
+}
+
+/* ================================================================
+ * psbt_trim finalize tests
+ *
+ * The trimmed PSBT is what the QR export sends back. It has to finalize on
+ * its own into the transaction the full signed PSBT gives, and to combine
+ * into the PSBT the coordinator kept, giving the full signed one back.
+ * ================================================================ */
+
+#define TRIM_KEY_A "[00000000/84'/0'/0']" XPUB_84 "/0/*"
+#define TRIM_KEY_B "[11111111/86'/0'/0']" XPUB_86 "/0/*"
+#define TRIM_WSH_MULTI "wsh(sortedmulti(2," TRIM_KEY_A "," TRIM_KEY_B "))"
+/* Signed by A alone, the witness still carries B's public key. */
+#define TRIM_WSH_OR_B "wsh(or_b(pk(" TRIM_KEY_A "),a:pkh(" TRIM_KEY_B ")))"
+/* Signed by A alone, the pkh branch is not executed. */
+#define TRIM_WSH_OR_D                                                          \
+  "wsh(or_d(pk(" TRIM_KEY_A "),and_v(v:pkh(" TRIM_KEY_B "),older(10))))"
+#define TR_PKH_LEAF_OURS                                                       \
+  "tr(" NUMS_H ",pkh([00000000/86'/0'/0']" XPUB_86 "/0/*))"
+
+typedef struct {
+  const uint8_t *spk;
+  size_t spk_len;
+  bool prev_tx;
+  bool witness_utxo;
+} trim_input_t;
+
+/* One input per entry, each spending a previous transaction built for its
+ * script and attached in the forms asked for; one OP_RETURN output. */
+static struct wally_psbt *make_spend_psbt(const trim_input_t *ins, size_t n) {
+  struct wally_tx *tx = NULL, *prevs[2] = {NULL, NULL};
+  struct wally_psbt *psbt = NULL;
+  uint8_t op_return[] = {0x6a};
+  bool ok = n <= 2 && wally_tx_init_alloc(2, 0, n, 1, &tx) == WALLY_OK;
+  for (size_t i = 0; ok && i < n; i++) {
+    uint8_t funding[32] = {0xaa, (uint8_t)i}, txid[32];
+    ok = wally_tx_init_alloc(2, 0, 1, 1, &prevs[i]) == WALLY_OK &&
+         wally_tx_add_raw_input(prevs[i], funding, sizeof(funding), 0,
+                                0xffffffff, NULL, 0, NULL, 0) == WALLY_OK &&
+         wally_tx_add_raw_output(prevs[i], 100000, ins[i].spk, ins[i].spk_len,
+                                 0) == WALLY_OK &&
+         wally_tx_get_txid(prevs[i], txid, sizeof(txid)) == WALLY_OK &&
+         wally_tx_add_raw_input(tx, txid, sizeof(txid), 0, 0xfffffffd, NULL, 0,
+                                NULL, 0) == WALLY_OK;
+  }
+  ok = ok &&
+       wally_tx_add_raw_output(tx, 1000, op_return, sizeof(op_return), 0) ==
+           WALLY_OK &&
+       wally_psbt_from_tx(tx, 0, 0, &psbt) == WALLY_OK;
+  for (size_t i = 0; ok && i < n; i++) {
+    if (ins[i].prev_tx)
+      ok = wally_psbt_set_input_utxo(psbt, i, prevs[i]) == WALLY_OK;
+    if (ok && ins[i].witness_utxo)
+      ok = wally_psbt_set_input_witness_utxo(psbt, i, &prevs[i]->outputs[0]) ==
+           WALLY_OK;
+  }
+  wally_tx_free(tx);
+  wally_tx_free(prevs[0]);
+  wally_tx_free(prevs[1]);
+  if (!ok) {
+    wally_psbt_free(psbt);
+    return NULL;
+  }
+  return psbt;
+}
+
+/* Lists the seed's key at m/purpose'/0'/0'/0/0 on input `i`, under a
+ * fingerprint of four `fp` bytes: 00000000 is ours. */
+static bool add_trim_origin(struct wally_psbt *psbt, size_t i, uint32_t purpose,
+                            uint8_t fp) {
+  char derivation[32];
+  struct ext_key *key = NULL;
+  const uint32_t path[] = {0x80000000 | purpose, 0x80000000, 0x80000000, 0, 0};
+  const unsigned char fingerprint[BIP32_KEY_FINGERPRINT_LEN] = {fp, fp, fp, fp};
+  snprintf(derivation, sizeof(derivation), "m/%u'/0'/0'/0/0",
+           (unsigned)purpose);
+  if (!psbt || !key_get_derived_key(derivation, &key))
+    return false;
+  bool ok = wally_psbt_add_input_keypath(
+                psbt, i, key->pub_key, EC_PUBLIC_KEY_LEN, fingerprint,
+                sizeof(fingerprint), path, 5) == WALLY_OK;
+  bip32_key_free(key);
+  return ok;
+}
+
+/* One or two single-key inputs of ours, each on the purpose its script is
+ * whitelisted for. */
+static struct wally_psbt *make_trim_single_sig_psbt(const trim_input_t *ins,
+                                                    const uint32_t *purposes,
+                                                    size_t n,
+                                                    uint32_t version) {
+  struct wally_psbt *psbt = make_spend_psbt(ins, n);
+  bool ok = psbt != NULL;
+  for (size_t i = 0; ok && i < n; i++) {
+    ok = add_trim_origin(psbt, i, purposes[i], 0x00);
+    if (ok && purposes[i] == 49) {
+      uint8_t redeem[WALLY_SCRIPTPUBKEY_P2WPKH_LEN];
+      size_t redeem_len = 0;
+      ok = wally_witness_program_from_bytes(
+               psbt->inputs[i].keypaths.items[0].key, EC_PUBLIC_KEY_LEN,
+               WALLY_SCRIPT_HASH160, redeem, sizeof(redeem),
+               &redeem_len) == WALLY_OK &&
+           wally_psbt_set_input_redeem_script(psbt, i, redeem, redeem_len) ==
+               WALLY_OK;
+    }
+  }
+  if (!ok) {
+    wally_psbt_free(psbt);
+    return NULL;
+  }
+  return psbt_roundtrip(psbt, version);
+}
+
+/* One input spending the wsh descriptor of keys A and B at child 0, listing
+ * both. `cosigned` has B sign first, as a cosigner that went before us. */
+static struct wally_psbt *make_trim_wsh_psbt(const char *desc, bool cosigned,
+                                             uint32_t version) {
+  struct wally_descriptor *d = parse_mainnet(desc);
+  struct wally_psbt *psbt = NULL;
+  struct ext_key *cosigner = NULL;
+  uint8_t spk[WALLY_SCRIPTPUBKEY_P2WSH_LEN], witness[PSBT_MAX_INNER_SCRIPT_LEN];
+  size_t spk_len = 0, witness_len = 0;
+  bool ok =
+      d &&
+      wally_descriptor_to_script(d, 1, 0, 0, 0, 0, 0, witness, sizeof(witness),
+                                 &witness_len) == WALLY_OK &&
+      witness_len <= sizeof(witness) &&
+      wally_witness_program_from_bytes(witness, witness_len,
+                                       WALLY_SCRIPT_SHA256, spk, sizeof(spk),
+                                       &spk_len) == WALLY_OK;
+  if (ok) {
+    const trim_input_t in = {spk, spk_len, false, true};
+    psbt = make_spend_psbt(&in, 1);
+  }
+  ok = ok && psbt &&
+       wally_psbt_set_input_witness_script(psbt, 0, witness, witness_len) ==
+           WALLY_OK &&
+       add_trim_origin(psbt, 0, 84, 0x00) && add_trim_origin(psbt, 0, 86, 0x11);
+  if (ok && cosigned)
+    ok = key_get_derived_key("m/86'/0'/0'/0/0", &cosigner) &&
+         wally_psbt_sign(psbt, cosigner->priv_key + 1, EC_PRIVATE_KEY_LEN,
+                         EC_FLAG_GRIND_R) == WALLY_OK &&
+         psbt->inputs[0].signatures.num_items == 1;
+  bip32_key_free(cosigner);
+  wally_descriptor_free(d);
+  if (!ok) {
+    wally_psbt_free(psbt);
+    return NULL;
+  }
+  return psbt_roundtrip(psbt, version);
+}
+
+static unsigned char *psbt_to_bytes(const struct wally_psbt *psbt,
+                                    size_t *len) {
+  unsigned char *bytes = NULL;
+  size_t written = 0;
+  if (wally_psbt_get_length(psbt, 0, len) != WALLY_OK ||
+      !(bytes = malloc(*len)) ||
+      wally_psbt_to_bytes(psbt, 0, bytes, *len, &written) != WALLY_OK ||
+      written != *len) {
+    free(bytes);
+    return NULL;
+  }
+  return bytes;
+}
+
+/* The transaction a copy of `psbt` finalizes to, NULL when an input cannot be
+ * finalized. */
+static unsigned char *finalized_tx(const struct wally_psbt *psbt, size_t *len) {
+  struct wally_psbt *copy = NULL;
+  struct wally_tx *tx = NULL;
+  unsigned char *bytes = NULL;
+  size_t written = 0;
+  if (wally_psbt_clone_alloc(psbt, 0, &copy) == WALLY_OK &&
+      wally_psbt_finalize(copy, 0) == WALLY_OK &&
+      wally_psbt_extract(copy, WALLY_PSBT_EXTRACT_FINAL, &tx) == WALLY_OK &&
+      wally_tx_get_length(tx, WALLY_TX_FLAG_USE_WITNESS, len) == WALLY_OK &&
+      (bytes = malloc(*len)) != NULL &&
+      (wally_tx_to_bytes(tx, WALLY_TX_FLAG_USE_WITNESS, bytes, *len,
+                         &written) != WALLY_OK ||
+       written != *len)) {
+    free(bytes);
+    bytes = NULL;
+  }
+  wally_tx_free(tx);
+  wally_psbt_free(copy);
+  return bytes;
+}
+
+/* What the trim leaves on an input besides its scripts and signatures. */
+enum { KEEPS_PREV_TX = 1, KEEPS_ORIGINS = 2, KEEPS_LEAF_SCRIPTS = 4 };
+
+static const char *trim_kept_mismatch(const struct wally_psbt *trimmed,
+                                      const unsigned *keeps) {
+  for (size_t i = 0; i < trimmed->num_inputs; i++) {
+    const struct wally_psbt_input *in = &trimmed->inputs[i];
+    size_t internal_key_len = 0;
+    wally_psbt_get_input_taproot_internal_key_len(trimmed, i,
+                                                  &internal_key_len);
+    bool origins = in->keypaths.num_items || in->taproot_leaf_paths.num_items ||
+                   in->taproot_leaf_hashes.num_items;
+    /* libwally finalizes some inputs from their scripts alone; other
+     * finalizers need the output being spent. */
+    if (!in->utxo && !in->witness_utxo)
+      return "no record of the output spent";
+    if ((in->utxo != NULL) != !!(keeps[i] & KEEPS_PREV_TX))
+      return "previous transaction kept or left out against the rule";
+    if (origins != !!(keeps[i] & KEEPS_ORIGINS))
+      return "key origins kept or left out against the rule";
+    if ((in->taproot_leaf_scripts.num_items != 0) !=
+        !!(keeps[i] & KEEPS_LEAF_SCRIPTS))
+      return "leaf scripts kept or left out against the rule";
+    if (internal_key_len)
+      return "taproot internal key kept";
+  }
+  return NULL;
+}
+
+/* Signs `psbt`, which it frees, with `desc` registered when the inputs need
+ * a registered policy. `keeps` has one entry per input. */
+static void check_trim_finalizes(const char *what, const char *desc,
+                                 struct wally_psbt *psbt,
+                                 const unsigned *keeps) {
+  char name[128];
+  size_t version = 0;
+  struct wally_psbt *unsigned_psbt = NULL, *trimmed = NULL;
+  unsigned char *full_tx = NULL, *trimmed_tx = NULL;
+  unsigned char *full = NULL, *combined = NULL;
+  size_t full_tx_len = 0, trimmed_tx_len = 0, full_len = 0, combined_len = 0;
+  psbt_sign_policy_t policy = {0};
+  psbt_sign_result_t res;
+  const char *err = NULL;
+
+  if (psbt)
+    wally_psbt_get_version(psbt, &version);
+  snprintf(name, sizeof(name), "trim v%u: %s finalizes", (unsigned)version,
+           what);
+  TEST(name);
+
+  registry_clear();
+  if (!psbt ||
+      (desc && !registry_add_from_string("trim", desc, STORAGE_FLASH, false)) ||
+      wally_psbt_clone_alloc(psbt, 0, &unsigned_psbt) != WALLY_OK)
+    err = "fixture";
+  else if (psbt_sign(psbt, false, policy, &res) == 0 ||
+           res.signed_ok != psbt->num_inputs)
+    err = "signing";
+  else if (!(full_tx = finalized_tx(psbt, &full_tx_len)))
+    err = "the full PSBT does not finalize";
+  else if (!(trimmed = psbt_roundtrip(trimmed_copy(psbt), version)))
+    err = "trim or reparse";
+  else if (!(trimmed_tx = finalized_tx(trimmed, &trimmed_tx_len)))
+    err = "the trimmed PSBT does not finalize";
+  else if (trimmed_tx_len != full_tx_len ||
+           memcmp(trimmed_tx, full_tx, full_tx_len) != 0)
+    err = "the trimmed PSBT finalizes to another transaction";
+  else if (wally_psbt_combine(unsigned_psbt, trimmed) != WALLY_OK ||
+           !(combined = psbt_to_bytes(unsigned_psbt, &combined_len)) ||
+           !(full = psbt_to_bytes(psbt, &full_len)))
+    err = "combine";
+  else if (combined_len != full_len || memcmp(combined, full, full_len) != 0)
+    err = "combined with the unsigned PSBT it is not the signed one";
+  else
+    err = trim_kept_mismatch(trimmed, keeps);
+
+  if (err)
+    FAIL(err);
+  else
+    PASS();
+  free(full_tx);
+  free(trimmed_tx);
+  free(full);
+  free(combined);
+  wally_psbt_free(trimmed);
+  wally_psbt_free(unsigned_psbt);
+  wally_psbt_free(psbt);
+  registry_clear();
+}
+
+static void test_trim_finalizes(void) {
+  const unsigned none[] = {0, 0};
+  const unsigned prev_tx[] = {KEEPS_PREV_TX};
+  const unsigned origins[] = {KEEPS_ORIGINS};
+  const unsigned leaf[] = {KEEPS_LEAF_SCRIPTS};
+  const unsigned leaf_and_origins[] = {KEEPS_LEAF_SCRIPTS | KEEPS_ORIGINS};
+  const unsigned second_prev_tx[] = {0, KEEPS_PREV_TX};
+
+  for (size_t v = 0; v < 2; v++) {
+    const uint32_t ver = PSBT_VERSIONS[v];
+    const trim_input_t wpkh_both = {REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH),
+                                    true, true};
+    const trim_input_t wpkh_prev = {REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH),
+                                    true, false};
+    const trim_input_t sh_wpkh = {REF_SPK_P2SH_P2WPKH,
+                                  sizeof(REF_SPK_P2SH_P2WPKH), false, true};
+    const trim_input_t pkh = {REF_SPK_P2PKH, sizeof(REF_SPK_P2PKH), true,
+                              false};
+    const trim_input_t mixed[] = {wpkh_both, pkh};
+    const uint32_t p84[] = {84}, p49[] = {49}, p44[] = {44},
+                   p84_44[] = {84, 44};
+
+    check_trim_finalizes("P2WPKH with both utxo forms", NULL,
+                         make_trim_single_sig_psbt(&wpkh_both, p84, 1, ver),
+                         none);
+    check_trim_finalizes("P2SH-P2WPKH", NULL,
+                         make_trim_single_sig_psbt(&sh_wpkh, p49, 1, ver),
+                         none);
+    check_trim_finalizes("P2WPKH with only its previous transaction", NULL,
+                         make_trim_single_sig_psbt(&wpkh_prev, p84, 1, ver),
+                         prev_tx);
+    check_trim_finalizes("P2PKH", NULL,
+                         make_trim_single_sig_psbt(&pkh, p44, 1, ver), prev_tx);
+    check_trim_finalizes("P2WPKH and P2PKH inputs", NULL,
+                         make_trim_single_sig_psbt(mixed, p84_44, 2, ver),
+                         second_prev_tx);
+
+    check_trim_finalizes("wsh(sortedmulti)", TRIM_WSH_MULTI,
+                         make_trim_wsh_psbt(TRIM_WSH_MULTI, true, ver), none);
+    check_trim_finalizes("wsh with an executed pkh", TRIM_WSH_OR_B,
+                         make_trim_wsh_psbt(TRIM_WSH_OR_B, false, ver),
+                         origins);
+    check_trim_finalizes("wsh with a pkh not executed", TRIM_WSH_OR_D,
+                         make_trim_wsh_psbt(TRIM_WSH_OR_D, false, ver),
+                         origins);
+
+    const char *bip86[] = {TR_BIP86_OURS};
+    const char *tree[] = {TR_OURS_WITH_TREE};
+    const char *both[] = {TR_OURS_INTERNAL_AND_LEAF};
+    const char *pk_leaf[] = {TR_LEAF_OURS};
+    const char *pkh_leaf[] = {TR_PKH_LEAF_OURS};
+    check_trim_finalizes("P2TR key path", NULL,
+                         make_tr_psbt(bip86, 1, 0, 0, ver), none);
+    check_trim_finalizes("P2TR key path of a script tree", TR_OURS_WITH_TREE,
+                         make_tr_psbt(tree, 1, 0, 0, ver), none);
+    check_trim_finalizes("P2TR key path and leaf signed",
+                         TR_OURS_INTERNAL_AND_LEAF,
+                         make_tr_psbt(both, 1, 0, 0, ver), leaf);
+    check_trim_finalizes("P2TR script path, pk leaf", TR_LEAF_OURS,
+                         make_tr_psbt(pk_leaf, 1, 0, 0, ver), leaf);
+    check_trim_finalizes("P2TR script path, pkh leaf", TR_PKH_LEAF_OURS,
+                         make_tr_psbt(pkh_leaf, 1, 0, 0, ver),
+                         leaf_and_origins);
+  }
 }
 
 /* ================================================================
@@ -4037,6 +4398,187 @@ static void test_overlong_keypaths_skipped(void) {
   memset(stub_fp, 0, sizeof(stub_fp));
 }
 
+/* Liana shape: our key on <0;1> in the primary path and on <2;3> in the
+ * recovery path. */
+#define LIANA_REGISTRY_DESC                                                    \
+  "wsh(or_d(multi(2,[00000000/84'/0'/0']" XPUB_84 "/<0;1>/*,"                  \
+  "[11111111/86'/0'/0']" XPUB_86 "/<0;1>/*),"                                  \
+  "and_v(v:multi(1,[00000000/84'/0'/0']" XPUB_84 "/<2;3>/*,"                   \
+  "[11111111/86'/0'/0']" XPUB_86 "/<2;3>/*),older(1008))))"
+
+/* Our key on m/84'/0'/0'/<chain>/5 and its keypath value. */
+static bool liana_key(uint8_t chain, unsigned char *pub_out,
+                      uint8_t kp_out[24]) {
+  const uint8_t kp_val[24] = {
+      0x00,  0x00, 0x00, 0x00, /* fp = 00000000 (stub) */
+      0x54,  0x00, 0x00, 0x80, /* 84' */
+      0x00,  0x00, 0x00, 0x80, /* 0'  */
+      0x00,  0x00, 0x00, 0x80, /* 0'  */
+      chain, 0x00, 0x00, 0x00, /* chain */
+      0x05,  0x00, 0x00, 0x00, /* index 5 */
+  };
+  char path[32];
+  snprintf(path, sizeof(path), "m/84'/0'/0'/%u/5", (unsigned)chain);
+  struct ext_key *derived = NULL;
+  if (!key_get_derived_key(path, &derived))
+    return false;
+  memcpy(pub_out, derived->pub_key, EC_PUBLIC_KEY_LEN);
+  memcpy(kp_out, kp_val, sizeof(kp_val));
+  bip32_key_free(derived);
+  return true;
+}
+
+/* The P2WSH script pubkey and witness script of the registered
+ * LIANA_REGISTRY_DESC at multipath index `k`, child 5. libwally needs room for
+ * the witness script to build the script pubkey. */
+static bool liana_scripts(uint32_t k, unsigned char *spk,
+                          unsigned char *witness, size_t *witness_len) {
+  const struct wally_descriptor *desc = registry_get(0)->desc;
+  unsigned char work[PSBT_MAX_INNER_SCRIPT_LEN];
+  size_t spk_len = 0;
+  if (wally_descriptor_to_script(desc, 0, 0, 0, k, 5, 0, work, sizeof(work),
+                                 &spk_len) != WALLY_OK ||
+      spk_len != WALLY_SCRIPTPUBKEY_P2WSH_LEN ||
+      wally_descriptor_to_script(desc, 1, 0, 0, k, 5, 0, witness,
+                                 PSBT_MAX_INNER_SCRIPT_LEN,
+                                 witness_len) != WALLY_OK ||
+      *witness_len > PSBT_MAX_INNER_SCRIPT_LEN)
+    return false;
+  memcpy(spk, work, spk_len);
+  return true;
+}
+
+/* Spends LIANA_REGISTRY_DESC at multipath index `k`, child 5. The keypaths name
+ * our primary key (chain k), our recovery key (chain 2 + k) and our key on the
+ * other primary chain, which the script does not hold: the first two sign, the
+ * third never does. */
+static void test_psbt_sign_registry_recovery_keys(uint32_t k) {
+  TEST(k ? "psbt_sign: liana change spend signs with both our keys"
+         : "psbt_sign: liana receive spend signs with both our keys");
+
+  registry_clear();
+  if (!registry_add_from_string("l", LIANA_REGISTRY_DESC, STORAGE_FLASH,
+                                false)) {
+    FAIL("registry_add_from_string");
+    return;
+  }
+
+  unsigned char spk[WALLY_SCRIPTPUBKEY_P2WSH_LEN],
+      witness[PSBT_MAX_INNER_SCRIPT_LEN];
+  size_t witness_len = 0;
+  if (!liana_scripts(k, spk, witness, &witness_len)) {
+    FAIL("script generation");
+    registry_clear();
+    return;
+  }
+
+  unsigned char primary[EC_PUBLIC_KEY_LEN], recovery[EC_PUBLIC_KEY_LEN],
+      other[EC_PUBLIC_KEY_LEN];
+  uint8_t kp_primary[24], kp_recovery[24], kp_other[24];
+  if (!liana_key(k, primary, kp_primary) ||
+      !liana_key(2 + k, recovery, kp_recovery) ||
+      !liana_key(1 - k, other, kp_other)) {
+    FAIL("key derivation");
+    registry_clear();
+    return;
+  }
+
+  /* The key the script does not hold comes first, so it is the one the
+   * input classifies on. */
+  struct wally_psbt *psbt = make_test_psbt(
+      spk, sizeof(spk), other, sizeof(other), kp_other, sizeof(kp_other));
+  if (!psbt ||
+      wally_psbt_set_input_witness_script(psbt, 0, witness, witness_len) !=
+          WALLY_OK ||
+      wally_map_add(&psbt->inputs[0].keypaths, recovery, sizeof(recovery),
+                    kp_recovery, sizeof(kp_recovery)) != WALLY_OK ||
+      wally_map_add(&psbt->inputs[0].keypaths, primary, sizeof(primary),
+                    kp_primary, sizeof(kp_primary)) != WALLY_OK) {
+    FAIL("PSBT construction");
+    wally_psbt_free(psbt);
+    registry_clear();
+    return;
+  }
+
+  input_ownership_t r = psbt_classify_input(psbt, 0, false);
+  psbt_sign_policy_t policy = {0};
+  psbt_sign_result_t res;
+  (void)psbt_sign(psbt, false, policy, &res);
+
+  const struct wally_map *sigs = &psbt->inputs[0].signatures;
+  size_t primary_ix = 0, recovery_ix = 0, other_ix = 0;
+  wally_map_find(sigs, primary, sizeof(primary), &primary_ix);
+  wally_map_find(sigs, recovery, sizeof(recovery), &recovery_ix);
+  wally_map_find(sigs, other, sizeof(other), &other_ix);
+  size_t num_sigs = sigs->num_items;
+  wally_psbt_free(psbt);
+  registry_clear();
+
+  if (r.ownership != PSBT_OWNERSHIP_OWNED_SAFE ||
+      r.claim.kind != CLAIM_REGISTRY)
+    FAIL("expected OWNED_SAFE via CLAIM_REGISTRY");
+  else if (r.claim.registry.multi_index != k || r.claim.registry.child_num != 5)
+    FAIL("wrong multi_index or child_num");
+  else if (!primary_ix)
+    FAIL("primary key did not sign");
+  else if (!recovery_ix)
+    FAIL("recovery key did not sign");
+  else if (other_ix)
+    FAIL("signed with a key the script does not hold");
+  else if (num_sigs != 2)
+    FAIL("expected exactly two signatures");
+  else if (res.attempted != 1 || res.signed_ok != 1)
+    FAIL("input not tallied as signed");
+  else
+    PASS();
+}
+
+/* A keypath on the other primary chain names our key at tuple position 1, so
+ * it cannot claim the script generated at position 0, though the descriptor
+ * generates it. */
+static void test_psbt_classify_registry_other_chain_refused(void) {
+  TEST("psbt_classify_input: keypath on chain 1 does not claim the chain 0 "
+       "script -> EXPECTED_OWNED");
+
+  registry_clear();
+  if (!registry_add_from_string("l", LIANA_REGISTRY_DESC, STORAGE_FLASH,
+                                false)) {
+    FAIL("registry_add_from_string");
+    return;
+  }
+
+  unsigned char spk[WALLY_SCRIPTPUBKEY_P2WSH_LEN],
+      witness[PSBT_MAX_INNER_SCRIPT_LEN];
+  size_t witness_len = 0;
+  unsigned char other[EC_PUBLIC_KEY_LEN];
+  uint8_t kp_other[24];
+  if (!liana_scripts(0, spk, witness, &witness_len) ||
+      !liana_key(1, other, kp_other)) {
+    FAIL("script generation or key derivation");
+    registry_clear();
+    return;
+  }
+
+  struct wally_psbt *psbt = make_test_psbt(
+      spk, sizeof(spk), other, sizeof(other), kp_other, sizeof(kp_other));
+  if (!psbt || wally_psbt_set_input_witness_script(psbt, 0, witness,
+                                                   witness_len) != WALLY_OK) {
+    FAIL("PSBT construction");
+    wally_psbt_free(psbt);
+    registry_clear();
+    return;
+  }
+
+  input_ownership_t r = psbt_classify_input(psbt, 0, false);
+  wally_psbt_free(psbt);
+  registry_clear();
+
+  if (r.ownership != PSBT_OWNERSHIP_EXPECTED_OWNED)
+    FAIL("expected EXPECTED_OWNED");
+  else
+    PASS();
+}
+
 /* Mixed two-input PSBT: input 0 is OWNED_SAFE (BIP84 verified), input 1 is
  * EXTERNAL (foreign fp). Verifies each input is classified independently and
  * that the per-input policy gate in psbt_sign signs exactly one of them. */
@@ -4108,16 +4650,284 @@ static void test_psbt_classify_multi_input_mixed(void) {
   PASS();
 }
 
-/* The signing gate is only real if it survives libwally signing the whole
- * PSBT at once. Input 1 here is a second UTXO at an address we own, labelled
- * with someone else's fingerprint so it classifies EXTERNAL; its keypath still
- * names the key input 0 signs with, so wally_psbt_sign() reaches it. */
-static void test_psbt_sign_denied_input_keeps_no_signature(void) {
-  TEST("psbt_sign: denied input naming our key keeps no signature");
+/* ================================================================
+ * Taptree signing
+ *
+ * A tr() whose internal key is spendable and whose leaves also name our keys
+ * gets a PSBT_IN_TAP_BIP32_DERIVATION entry per key, which is the coordinator
+ * asking for a signature from each. The internal key signs the key path, a
+ * leaf key signs its leaves.
+ * ================================================================ */
+
+/* Internal key on m/86'/0'/0', one leaf key on m/84'/0'/0'. Two different
+ * keys, so no reuse between the internal key and the leaf. */
+#define DESC_TAPTREE                                                           \
+  "tr([00000000/86'/0'/0']" XPUB_86 "/0/*,"                                    \
+  "pk([00000000/84'/0'/0']" XPUB_84 "/0/*))"
+
+/* Add one PSBT_IN_TAP_BIP32_DERIVATION entry: the keypath in taproot_leaf_paths
+ * and the tapleaf hashes it covers in taproot_leaf_hashes, both keyed by the
+ * x-only pubkey. An empty hash list marks the internal key. */
+static bool add_taproot_key(struct wally_psbt *psbt, const unsigned char *xonly,
+                            const uint8_t *keypath, size_t keypath_len,
+                            const unsigned char *leaf_hashes,
+                            size_t leaf_hashes_len) {
+  return wally_map_add(&psbt->inputs[0].taproot_leaf_paths, xonly,
+                       EC_XONLY_PUBLIC_KEY_LEN, keypath,
+                       keypath_len) == WALLY_OK &&
+         wally_map_merkle_path_add(&psbt->inputs[0].taproot_leaf_hashes, xonly,
+                                   EC_XONLY_PUBLIC_KEY_LEN, leaf_hashes,
+                                   leaf_hashes_len) == WALLY_OK;
+}
+
+/* Build a single-input PSBT spending DESC_TAPTREE at child 0, populated the
+ * way a coordinator would: internal key, merkle root, leaf script with its
+ * control block, and a taproot keypath per key we are asked to sign with.
+ * `leaf_first` puts the leaf key ahead of the internal key in the derivation
+ * map, which is what a single-key signer would have picked. */
+static struct wally_psbt *make_taptree_psbt(bool leaf_first) {
+  struct wally_descriptor *desc = NULL;
+  struct wally_tx *tx = NULL;
+  struct wally_psbt *psbt = NULL;
+  struct wally_tx_output *utxo = NULL;
+  struct ext_key *internal = NULL, *leaf = NULL;
+  unsigned char spk[64], merkle[32], leaf_hash[32];
+  unsigned char script[128], control[128];
+  unsigned char txid[32];
+  size_t spk_len = 0, script_len = 0, control_len = 0;
+  /* fp(4) then little-endian path components, as PSBT keypath values are
+   * serialized: m/86'/0'/0'/0/0 and m/84'/0'/0'/0/0 under our fingerprint. */
+  const uint8_t kp_internal[] = {
+      0x00, 0x00, 0x00, 0x00, 0x56, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80,
+      0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  const uint8_t kp_leaf[] = {
+      0x00, 0x00, 0x00, 0x00, 0x54, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80,
+      0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+
+  if (wally_descriptor_parse(DESC_TAPTREE, NULL, WALLY_NETWORK_BITCOIN_MAINNET,
+                             0, &desc) != WALLY_OK)
+    return NULL;
+
+  if (wally_descriptor_to_script(desc, 0, 0, 0, 0, 0, 0, spk, sizeof(spk),
+                                 &spk_len) != WALLY_OK ||
+      wally_descriptor_get_taproot_merkle_root(desc, 0, 0, 0, merkle,
+                                               sizeof(merkle)) != WALLY_OK ||
+      wally_descriptor_get_taproot_leaf_hash(desc, 0, 0, 0, 0, leaf_hash,
+                                             sizeof(leaf_hash)) != WALLY_OK ||
+      wally_descriptor_get_taproot_leaf_script(
+          desc, 0, 0, 0, 0, script, sizeof(script), &script_len) != WALLY_OK ||
+      wally_descriptor_get_taproot_control_block(
+          desc, 0, 0, 0, 0, control, sizeof(control), &control_len) != WALLY_OK)
+    goto fail;
+
+  if (!key_get_derived_key("m/86'/0'/0'/0/0", &internal) ||
+      !key_get_derived_key("m/84'/0'/0'/0/0", &leaf))
+    goto fail;
+
+  memset(txid, 0xab, sizeof(txid));
+  if (wally_tx_init_alloc(2, 0, 1, 1, &tx) != WALLY_OK)
+    goto fail;
+  wally_tx_add_raw_input(tx, txid, sizeof(txid), 0, 0xffffffff, NULL, 0, NULL,
+                         0);
+  {
+    unsigned char op_return[] = {0x6a};
+    wally_tx_add_raw_output(tx, 0, op_return, sizeof(op_return), 0);
+  }
+  if (wally_psbt_from_tx(tx, 0, 0, &psbt) != WALLY_OK)
+    goto fail;
+
+  if (wally_tx_output_init_alloc(100000, spk, spk_len, &utxo) != WALLY_OK ||
+      wally_psbt_set_input_witness_utxo(psbt, 0, utxo) != WALLY_OK)
+    goto fail;
+
+  if (wally_psbt_input_set_taproot_internal_key(
+          &psbt->inputs[0], internal->pub_key + 1, EC_XONLY_PUBLIC_KEY_LEN) !=
+          WALLY_OK ||
+      wally_psbt_input_add_taproot_leaf_script(&psbt->inputs[0], control,
+                                               control_len, script,
+                                               script_len) != WALLY_OK)
+    goto fail;
+  if (wally_map_add_integer(&psbt->inputs[0].psbt_fields,
+                            0x18 /* merkle root */, merkle,
+                            sizeof(merkle)) != WALLY_OK)
+    goto fail;
+
+  /* An empty tapleaf hash list marks the internal key; the leaf key lists the
+   * leaf it can spend. */
+  if (leaf_first &&
+      !add_taproot_key(psbt, leaf->pub_key + 1, kp_leaf, sizeof(kp_leaf),
+                       leaf_hash, sizeof(leaf_hash)))
+    goto fail;
+  if (!add_taproot_key(psbt, internal->pub_key + 1, kp_internal,
+                       sizeof(kp_internal), NULL, 0))
+    goto fail;
+  if (!leaf_first &&
+      !add_taproot_key(psbt, leaf->pub_key + 1, kp_leaf, sizeof(kp_leaf),
+                       leaf_hash, sizeof(leaf_hash)))
+    goto fail;
+
+  wally_tx_output_free(utxo);
+  wally_tx_free(tx);
+  bip32_key_free(internal);
+  bip32_key_free(leaf);
+  wally_descriptor_free(desc);
+  return psbt;
+
+fail:
+  if (utxo)
+    wally_tx_output_free(utxo);
+  if (tx)
+    wally_tx_free(tx);
+  if (psbt)
+    wally_psbt_free(psbt);
+  if (internal)
+    bip32_key_free(internal);
+  if (leaf)
+    bip32_key_free(leaf);
+  if (desc)
+    wally_descriptor_free(desc);
+  return NULL;
+}
+
+/* Registers DESC_TAPTREE so the input classifies against it, runs psbt_sign,
+ * and reports the signature counts. */
+static const char *sign_taptree(bool leaf_first, size_t *key_sig_len,
+                                size_t *leaf_sigs, psbt_sign_result_t *res) {
+  struct wally_psbt *psbt = make_taptree_psbt(leaf_first);
+  if (!psbt)
+    return "make_taptree_psbt";
+
+  registry_clear();
+  if (!registry_add_from_string("tt", DESC_TAPTREE, STORAGE_FLASH, false)) {
+    wally_psbt_free(psbt);
+    return "registry_add_from_string";
+  }
+
+  if (psbt_classify_input(psbt, 0, false).ownership !=
+      PSBT_OWNERSHIP_OWNED_SAFE) {
+    wally_psbt_free(psbt);
+    registry_clear();
+    return "taptree input did not classify OWNED_SAFE";
+  }
+
+  psbt_sign_policy_t policy = {0};
+  (void)psbt_sign(psbt, false, policy, res);
+
+  *key_sig_len = 0;
+  wally_psbt_get_input_taproot_signature_len(psbt, 0, key_sig_len);
+  *leaf_sigs = psbt->inputs[0].taproot_leaf_signatures.num_items;
+
+  wally_psbt_free(psbt);
+  registry_clear();
+  return NULL;
+}
+
+static void test_psbt_sign_taptree_signs_every_listed_key(void) {
+  TEST("psbt_sign: taptree input signs both the internal key and the leaf");
+
+  size_t key_sig_len = 0, leaf_sigs = 0;
+  psbt_sign_result_t res;
+  const char *err = sign_taptree(false, &key_sig_len, &leaf_sigs, &res);
+  if (err) {
+    FAIL(err);
+    return;
+  }
+
+  if (!key_sig_len)
+    FAIL("no key-path signature from the internal key");
+  else if (leaf_sigs != 1)
+    FAIL("expected exactly one leaf signature");
+  else if (res.attempted != 1 || res.signed_ok != 1)
+    FAIL("input not tallied as signed");
+  else
+    PASS();
+}
+
+static void test_psbt_sign_taptree_order_independent(void) {
+  TEST("psbt_sign: taptree signs both keys whichever is listed first");
+
+  size_t key_sig_len = 0, leaf_sigs = 0;
+  psbt_sign_result_t res;
+  const char *err = sign_taptree(true, &key_sig_len, &leaf_sigs, &res);
+  if (err) {
+    FAIL(err);
+    return;
+  }
+
+  if (!key_sig_len || leaf_sigs != 1)
+    FAIL("leaf-first ordering lost a signature");
+  else
+    PASS();
+}
+
+/* A second signing pass over an input whose key path is already signed must
+ * still add the leaf signature: the key-path signature does not make the leaf
+ * key's signature unwanted. */
+static void test_psbt_sign_taptree_leaf_after_key_path(void) {
+  TEST("psbt_sign: taptree leaf is signed when the key path already is");
+
+  struct wally_psbt *psbt = make_taptree_psbt(false);
+  if (!psbt) {
+    FAIL("make_taptree_psbt");
+    return;
+  }
+
+  registry_clear();
+  if (!registry_add_from_string("tt", DESC_TAPTREE, STORAGE_FLASH, false)) {
+    wally_psbt_free(psbt);
+    FAIL("registry_add_from_string");
+    return;
+  }
+
+  psbt_sign_policy_t policy = {0};
+  psbt_sign_result_t res;
+  (void)psbt_sign(psbt, false, policy, &res);
+
+  size_t key_sig_len = 0;
+  wally_psbt_get_input_taproot_signature_len(psbt, 0, &key_sig_len);
+  if (!key_sig_len || psbt->inputs[0].taproot_leaf_signatures.num_items != 1) {
+    wally_psbt_free(psbt);
+    registry_clear();
+    FAIL("first pass did not sign both keys");
+    return;
+  }
+
+  /* Keep the key-path signature, drop the leaf one, and sign again */
+  wally_map_clear(&psbt->inputs[0].taproot_leaf_signatures);
+  (void)psbt_sign(psbt, false, policy, &res);
+
+  key_sig_len = 0;
+  wally_psbt_get_input_taproot_signature_len(psbt, 0, &key_sig_len);
+  size_t leaf_sigs = psbt->inputs[0].taproot_leaf_signatures.num_items;
+  wally_psbt_free(psbt);
+  registry_clear();
+
+  if (!key_sig_len)
+    FAIL("the key-path signature was lost");
+  else if (leaf_sigs != 1)
+    FAIL("no leaf signature beside the existing key-path signature");
+  else
+    PASS();
+}
+
+/* The signing gate is only real if libwally, which signs a whole PSBT at once,
+ * cannot get past it. Input 1 here is a second UTXO at an address we own,
+ * labelled with someone else's fingerprint so it classifies EXTERNAL; its
+ * keypath still names the key input 0 signs with. */
+static void test_psbt_sign_denied_input_keeps_no_signature(bool uncompressed) {
+  TEST(uncompressed
+           ? "psbt_sign: denied input naming our uncompressed key is reported"
+           : "psbt_sign: denied input naming our key keeps no signature");
 
   struct ext_key *derived = NULL;
-  if (!key_get_derived_key("m/84'/0'/0'/0/0", &derived)) {
+  uint8_t full[EC_PUBLIC_KEY_UNCOMPRESSED_LEN];
+  if (!key_get_derived_key("m/84'/0'/0'/0/0", &derived) ||
+      wally_ec_public_key_decompress(derived->pub_key, EC_PUBLIC_KEY_LEN, full,
+                                     sizeof(full)) != WALLY_OK) {
     FAIL("key derivation failed");
+    bip32_key_free(derived);
     return;
   }
 
@@ -4139,8 +4949,9 @@ static void test_psbt_sign_denied_input_keeps_no_signature(void) {
   struct wally_psbt *psbt = make_two_input_psbt(
       REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH), derived->pub_key,
       sizeof(derived->pub_key), kp_ours, sizeof(kp_ours), REF_SPK_P2WPKH,
-      sizeof(REF_SPK_P2WPKH), derived->pub_key, sizeof(derived->pub_key),
-      kp_foreign, sizeof(kp_foreign));
+      sizeof(REF_SPK_P2WPKH), uncompressed ? full : derived->pub_key,
+      uncompressed ? sizeof(full) : sizeof(derived->pub_key), kp_foreign,
+      sizeof(kp_foreign));
   bip32_key_free(derived);
   if (!psbt) {
     FAIL("make_two_input_psbt");
@@ -4169,9 +4980,158 @@ static void test_psbt_sign_denied_input_keeps_no_signature(void) {
   else if (sigs1 != 0)
     FAIL("denied input kept a signature");
   else if (res.blocked != 1)
-    FAIL("discarded signature not reported");
+    FAIL("refused input listing our key not reported");
   else
     PASS();
+}
+
+/* Counts the signing calls and the most inputs any of them could sign: those
+ * whose key origins are in the PSBT at the time. */
+static size_t sign_calls, most_signable;
+int __real_wally_psbt_sign_bip32(struct wally_psbt *psbt,
+                                 const struct ext_key *hdkey, uint32_t flags);
+int __wrap_wally_psbt_sign_bip32(struct wally_psbt *psbt,
+                                 const struct ext_key *hdkey, uint32_t flags) {
+  size_t signable = 0;
+  for (size_t i = 0; i < psbt->num_inputs; i++)
+    signable += psbt->inputs[i].keypaths.num_items ||
+                psbt->inputs[i].taproot_leaf_paths.num_items;
+  sign_calls++;
+  if (signable > most_signable)
+    most_signable = signable;
+  return __real_wally_psbt_sign_bip32(psbt, hdkey, flags);
+}
+
+/* Inputs on one address all list the key each of them is signed with, so
+ * signing them together would sign each once per input. */
+static void test_psbt_sign_one_input_at_a_time(void) {
+  registry_clear();
+  bool registered =
+      registry_add_from_string("leaf", TR_LEAF_OURS, STORAGE_FLASH, false);
+  for (int taproot = 0; taproot <= 1; taproot++) {
+    TEST(taproot ? "psbt_sign: taproot leaf inputs are signed one at a time"
+                 : "psbt_sign: P2WPKH inputs are signed one at a time");
+    const char *descs[] = {TR_LEAF_OURS, TR_LEAF_OURS, TR_LEAF_OURS};
+    struct wally_psbt *psbt =
+        taproot ? make_tr_psbt(descs, 3, 0, 0, WALLY_PSBT_VERSION_0)
+                : make_reused_address_psbt();
+    if (!psbt || !registered) {
+      FAIL("fixture");
+      wally_psbt_free(psbt);
+      continue;
+    }
+    psbt_sign_policy_t policy = {0};
+    psbt_sign_result_t res;
+    sign_calls = most_signable = 0;
+    size_t n = psbt_sign(psbt, false, policy, &res);
+    bool complete = true;
+    for (size_t i = 0; i < psbt->num_inputs; i++) {
+      const struct wally_psbt_input *in = &psbt->inputs[i];
+      complete =
+          complete && (taproot ? in->taproot_leaf_signatures.num_items == 1 &&
+                                     in->taproot_leaf_paths.num_items == 1
+                               : in->signatures.num_items == 1 &&
+                                     in->keypaths.num_items == 1);
+    }
+    if (n != psbt->num_inputs || res.signed_ok != psbt->num_inputs ||
+        res.blocked)
+      FAIL("every input should be signed");
+    else if (!complete)
+      FAIL("expected one signature and the key origin on every input");
+    else if (sign_calls != psbt->num_inputs || most_signable != 1)
+      FAIL("a signing call could reach another input");
+    else
+      PASS();
+    wally_psbt_free(psbt);
+  }
+  registry_clear();
+}
+
+/* Input 1 is ours, at m/84'/0'/0'/0/1. Input 0 is on the same address. */
+static struct wally_psbt *make_second_key_psbt(const uint8_t *fp0,
+                                               struct ext_key **key_out) {
+  uint8_t kp0[24] = {0x00, 0x00, 0x00, 0x00, 0x54, 0x00, 0x00, 0x80,
+                     0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80,
+                     0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00};
+  uint8_t kp1[24], spk[22];
+  size_t spk_len = 0;
+  memcpy(kp1, kp0, sizeof(kp1));
+  memcpy(kp0, fp0, BIP32_KEY_FINGERPRINT_LEN);
+  if (!key_get_derived_key("m/84'/0'/0'/0/1", key_out) ||
+      wally_witness_program_from_bytes((*key_out)->pub_key, EC_PUBLIC_KEY_LEN,
+                                       WALLY_SCRIPT_HASH160, spk, sizeof(spk),
+                                       &spk_len) != WALLY_OK)
+    return NULL;
+  return make_two_input_psbt(
+      spk, spk_len, (*key_out)->pub_key, EC_PUBLIC_KEY_LEN, kp0, sizeof(kp0),
+      spk, spk_len, (*key_out)->pub_key, EC_PUBLIC_KEY_LEN, kp1, sizeof(kp1));
+}
+
+static void test_psbt_sign_refused_input_without_utxo(void) {
+  TEST("psbt_sign: a refused input with no utxo does not stop ours");
+  const uint8_t foreign[BIP32_KEY_FINGERPRINT_LEN] = {0xde, 0xad, 0xbe, 0xef};
+  struct ext_key *key = NULL;
+  struct wally_psbt *psbt = make_second_key_psbt(foreign, &key);
+  if (!psbt) {
+    FAIL("fixture");
+    bip32_key_free(key);
+    return;
+  }
+  wally_psbt_input_set_witness_utxo(&psbt->inputs[0], NULL);
+  psbt_sign_policy_t policy = {0};
+  psbt_sign_result_t res;
+  size_t n = psbt_sign(psbt, false, policy, &res);
+  if (n != 1 || res.attempted != 1 || res.signed_ok != 1 ||
+      psbt->inputs[1].signatures.num_items != 1)
+    FAIL("our input was not signed");
+  else if (psbt->inputs[0].signatures.num_items != 0)
+    FAIL("the refused input was signed");
+  else if (res.blocked)
+    FAIL("an input nothing could sign was reported as refused a signature");
+  else
+    PASS();
+  wally_psbt_free(psbt);
+  bip32_key_free(key);
+}
+
+/* Both inputs are cleared, but input 1 also lists the key of input 0, which is
+ * not in its script. */
+static void test_psbt_sign_ignores_other_listed_keys(void) {
+  TEST("psbt_sign: an input is not signed with another input's key");
+  const uint8_t ours[BIP32_KEY_FINGERPRINT_LEN] = {0};
+  struct ext_key *key = NULL, *first = NULL;
+  struct wally_psbt *psbt = make_second_key_psbt(ours, &key);
+  struct wally_tx_output *utxo = NULL;
+  if (!psbt || !key_get_derived_key("m/84'/0'/0'/0/0", &first) ||
+      wally_tx_output_init_alloc(100000, REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH),
+                                 &utxo) != WALLY_OK) {
+    FAIL("fixture");
+  } else {
+    const uint32_t path[] = {0x80000054, 0x80000000, 0x80000000, 0, 0};
+    wally_psbt_set_input_witness_utxo(psbt, 0, utxo);
+    wally_map_clear(&psbt->inputs[0].keypaths);
+    for (size_t i = 0; i < 2; i++)
+      wally_psbt_add_input_keypath(psbt, (uint32_t)i, first->pub_key,
+                                   EC_PUBLIC_KEY_LEN, ours, sizeof(ours), path,
+                                   5);
+    psbt_sign_policy_t policy = {0};
+    psbt_sign_result_t res;
+    size_t n = psbt_sign(psbt, false, policy, &res);
+    size_t idx = 0;
+    if (n != 2 || res.signed_ok != 2)
+      FAIL("both inputs should be signed");
+    else if (psbt->inputs[1].signatures.num_items != 1 ||
+             wally_map_find(&psbt->inputs[1].signatures, key->pub_key,
+                            EC_PUBLIC_KEY_LEN, &idx) != WALLY_OK ||
+             !idx)
+      FAIL("input 1 should hold the signature of its own key only");
+    else
+      PASS();
+  }
+  wally_tx_output_free(utxo);
+  wally_psbt_free(psbt);
+  bip32_key_free(first);
+  bip32_key_free(key);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4195,7 +5155,7 @@ static const char *regen_registry_scripts(const char *desc_str,
   claim.registry.multi_index = multi_index;
   claim.registry.child_num = child_num;
 
-  if (!claim_regenerate(&claim, false, out))
+  if (!claim_regenerate(&claim, NULL, out))
     return "claim_regenerate returned false";
   return NULL;
 }
@@ -4292,7 +5252,7 @@ static void test_claim_local_wrap(void) {
         .kind = CLAIM_REGISTRY,
         .registry = {.entry = e, .multi_index = 1, .child_num = 7}};
     to_script_calls = 0;
-    bool regenerated = added && e && claim_regenerate(&claim, false, &out);
+    bool regenerated = added && e && claim_regenerate(&claim, NULL, &out);
     size_t calls = to_script_calls;
     if (!regenerated)
       FAIL("claim_regenerate failed");
@@ -4337,6 +5297,56 @@ static void test_claim_shape_prefilter(void) {
     PASS();
   wally_psbt_free(psbt);
   registry_clear();
+}
+
+/* Counts private derivations made outside key.c. */
+static size_t derivations;
+bool __real_key_get_derived_key_components(const uint32_t *path,
+                                           size_t path_depth,
+                                           struct ext_key **key_out);
+bool __wrap_key_get_derived_key_components(const uint32_t *path,
+                                           size_t path_depth,
+                                           struct ext_key **key_out) {
+  derivations++;
+  return __real_key_get_derived_key_components(path, path_depth, key_out);
+}
+
+static void test_classify_derives_once(void) {
+  static const struct {
+    const char *name;
+    struct wally_psbt *(*make)(void);
+    bool output;
+    psbt_ownership_t ownership;
+  } cases[] = {
+      {"classify: an OWNED_SAFE input costs one derivation", make_safe_psbt,
+       false, PSBT_OWNERSHIP_OWNED_SAFE},
+      {"classify: an OWNED_UNSAFE input costs one derivation", make_unsafe_psbt,
+       false, PSBT_OWNERSHIP_OWNED_UNSAFE},
+      {"classify: an EXPECTED_OWNED input costs one derivation",
+       make_expected_owned_psbt, false, PSBT_OWNERSHIP_EXPECTED_OWNED},
+      {"classify: an OWNED_SAFE output costs one derivation",
+       make_owned_output_psbt, true, PSBT_OWNERSHIP_OWNED_SAFE},
+  };
+  registry_clear();
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    TEST(cases[i].name);
+    struct wally_psbt *psbt = cases[i].make();
+    if (!psbt) {
+      FAIL("fixture");
+      continue;
+    }
+    derivations = 0;
+    psbt_ownership_t ownership =
+        cases[i].output ? psbt_classify_output(psbt, 0, false).ownership
+                        : psbt_classify_input(psbt, 0, false).ownership;
+    if (ownership != cases[i].ownership)
+      FAIL("wrong ownership");
+    else if (derivations != 1)
+      FAIL("the key at the keypath was derived again");
+    else
+      PASS();
+    wally_psbt_free(psbt);
+  }
 }
 
 /* Keypaths that claim our fingerprint but list another key cannot be signed
@@ -4594,7 +5604,12 @@ static void gate_case_init(gate_case_t *c) {
 
 static psbt_gate_t gate_run(struct wally_psbt *psbt, const gate_case_t *c,
                             psbt_gate_report_t *report) {
-  return psbt_gate_check(psbt, c->inputs, c->outputs, &c->settings, report);
+  psbt_owners_t owners = {.inputs = (input_ownership_t *)c->inputs,
+                          .outputs = (output_ownership_t *)c->outputs,
+                          .num_inputs = psbt->num_inputs,
+                          .num_outputs = psbt->num_outputs};
+  psbt_audit_input_amounts(psbt, &owners.amounts, NULL);
+  return psbt_gate_check(psbt, &owners, &c->settings, report);
 }
 
 static void test_gate_order(void) {
@@ -4673,7 +5688,7 @@ static void test_gate_order(void) {
                          0xffffffff, NULL, 0, NULL, 0);
   wally_tx_add_raw_output(forged, 1000, REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH),
                           0);
-  wally_psbt_set_input_utxo(psbt, 1, forged);
+  set_unchecked_utxo(psbt, 1, forged);
   wally_tx_free(forged);
   if (!err && (gate_run(psbt, &c, &r) != PSBT_GATE_INVALID_AMOUNT ||
                r.amounts.first_invalid != 1))
@@ -4701,6 +5716,83 @@ static void test_gate_order(void) {
 
   if (err)
     FAIL(err);
+  else
+    PASS();
+  wally_psbt_free(psbt);
+}
+
+static void test_gate_total_output(void) {
+  TEST("psbt_gate_check: totals the outputs at either PSBT version");
+
+  struct wally_psbt *psbt =
+      make_gate_psbt(REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH));
+  if (!psbt) {
+    FAIL("make_gate_psbt");
+    return;
+  }
+  gate_add_output(psbt, 5000, REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH));
+  gate_case_t c;
+  gate_case_init(&c);
+  psbt_gate_report_t r;
+
+  if (gate_run(psbt, &c, &r) != PSBT_GATE_ALLOW || r.total_output != 105000)
+    FAIL("wrong v0 total");
+  else if (wally_psbt_set_version(psbt, 0, WALLY_PSBT_VERSION_2) != WALLY_OK)
+    FAIL("could not convert the fixture to v2");
+  else if (gate_run(psbt, &c, &r) != PSBT_GATE_ALLOW ||
+           r.total_output != 105000)
+    FAIL("v2 total should match v0");
+  else
+    PASS();
+  wally_psbt_free(psbt);
+}
+
+/* Whichever allocation fails, an output too long to show is never let through
+ * to the review. */
+static void test_gate_unshowable_output_out_of_memory(uint32_t version) {
+  char name[96];
+  snprintf(name, sizeof(name),
+           "psbt_gate_check v%u: an unshowable output is refused when memory "
+           "runs out",
+           (unsigned)version);
+  TEST(name);
+
+  struct wally_psbt *psbt =
+      make_gate_psbt(REF_SPK_P2WPKH, sizeof(REF_SPK_P2WPKH));
+  if (!psbt) {
+    FAIL("make_gate_psbt");
+    return;
+  }
+  if (wally_psbt_set_version(psbt, 0, version) != WALLY_OK) {
+    FAIL("set_version");
+    wally_psbt_free(psbt);
+    return;
+  }
+  uint8_t long_script[PSBT_MAX_SHOWN_SCRIPT_LEN + 1];
+  memset(long_script, 0x51, sizeof(long_script));
+  gate_add_output(psbt, 0, long_script, sizeof(long_script));
+
+  gate_case_t c;
+  gate_case_init(&c);
+  psbt_gate_report_t r;
+  psbt_gate_t gate = PSBT_GATE_ALLOW;
+  int failures = 0;
+  bool allowed = false, failed = true;
+  while (failed) {
+    fail_malloc_at = failures;
+    gate = gate_run(psbt, &c, &r);
+    failed = fail_malloc_at < 0;
+    fail_malloc_at = -1;
+    failures += failed;
+    allowed = allowed || gate == PSBT_GATE_ALLOW;
+  }
+
+  if (!failures)
+    FAIL("no allocation was made to fail");
+  else if (allowed)
+    FAIL("a failed allocation let the output through");
+  else if (gate != PSBT_GATE_UNSHOWABLE_OUTPUT)
+    FAIL("expected PSBT_GATE_UNSHOWABLE_OUTPUT with memory available");
   else
     PASS();
   wally_psbt_free(psbt);
@@ -4886,7 +5978,6 @@ int main(void) {
   test_fee_percent();
   test_output_destination();
   test_dust_threshold();
-  test_total_output_value();
 
   printf("\n=== psbt_sign policy-gate tests ===\n\n");
 
@@ -4896,7 +5987,14 @@ int main(void) {
   test_psbt_sign_gate_external_always_skipped();
   test_psbt_classify_multi_input_mixed();
   test_overlong_keypaths_skipped();
-  test_psbt_sign_denied_input_keeps_no_signature();
+  test_psbt_sign_taptree_signs_every_listed_key();
+  test_psbt_sign_taptree_order_independent();
+  test_psbt_sign_taptree_leaf_after_key_path();
+  test_psbt_sign_denied_input_keeps_no_signature(false);
+  test_psbt_sign_denied_input_keeps_no_signature(true);
+  test_psbt_sign_one_input_at_a_time();
+  test_psbt_sign_refused_input_without_utxo();
+  test_psbt_sign_ignores_other_listed_keys();
   test_psbt_classify_registry_wsh_owned();
   test_psbt_classify_registry_wsh_tampered_witness();
   test_psbt_classify_registry_miniscript_owned();
@@ -4914,6 +6012,7 @@ int main(void) {
   test_tr_script_path_denied_input();
   test_tr_key_path_verified();
   test_claim_shape_prefilter();
+  test_classify_derives_once();
   test_bogus_keypaths_cost_nothing();
   test_restore_without_memory();
   test_known_answer_signatures();
@@ -4928,6 +6027,9 @@ int main(void) {
     test_sign_every_own_key_wsh();
     test_sign_every_own_key_tr();
   }
+  test_psbt_sign_registry_recovery_keys(0);
+  test_psbt_sign_registry_recovery_keys(1);
+  test_psbt_classify_registry_other_chain_refused();
 
   printf("\n=== PSBTv2 tests ===\n\n");
 
@@ -4936,10 +6038,14 @@ int main(void) {
   test_sign_counts_reused_address();
   test_tx_alloc_rejects_bad_amount();
   test_gate_order();
+  test_gate_total_output();
+  test_gate_unshowable_output_out_of_memory(WALLY_PSBT_VERSION_0);
+  test_gate_unshowable_output_out_of_memory(WALLY_PSBT_VERSION_2);
   test_gate_taproot_missing_amount();
   test_trim_leaves_out_previous_transactions();
   test_trim_psbt_v2_in_place();
   test_trim_v0_keeps_signatures();
+  test_trim_finalizes();
 
   key_unload();
 

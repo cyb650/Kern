@@ -227,10 +227,7 @@ static void deferred_init_cb(lv_timer_t *timer) {
   (void)timer;
   init_timer = NULL;
 
-  if (loading_label) {
-    lv_obj_del(loading_label);
-    loading_label = NULL;
-  }
+  ui_delete_obj(&loading_label);
 
   /* Remount fresh each time the page opens: the card may have been swapped
    * since a previous visit and there is no card-detect line to notice. */
@@ -266,15 +263,9 @@ void sd_file_browser_create(lv_obj_t *parent,
   lv_timer_set_repeat_count(init_timer, 1);
 }
 
-void sd_file_browser_show(void) {
-  if (browser_screen)
-    lv_obj_clear_flag(browser_screen, LV_OBJ_FLAG_HIDDEN);
-}
+void sd_file_browser_show(void) { ui_show(browser_screen); }
 
-void sd_file_browser_hide(void) {
-  if (browser_screen)
-    lv_obj_add_flag(browser_screen, LV_OBJ_FLAG_HIDDEN);
-}
+void sd_file_browser_hide(void) { ui_hide(browser_screen); }
 
 void sd_file_browser_destroy(void) {
   session_cleanup_unregister(sd_file_browser_destroy);
@@ -286,10 +277,7 @@ void sd_file_browser_destroy(void) {
     ui_menu_destroy(browser_menu);
     browser_menu = NULL;
   }
-  if (browser_screen) {
-    lv_obj_del(browser_screen);
-    browser_screen = NULL;
-  }
+  ui_delete_obj(&browser_screen);
   loading_label = NULL;
 
   cleanup_listing();

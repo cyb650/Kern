@@ -3,9 +3,11 @@
 #include "core/key.h"
 #include "core/registry.h"
 #include "core/storage.h"
+#include "core/test/descriptor_helpers.h"
 #include "core/wallet.h"
 #include "esp_lvgl_port.h"
 #include "pages/scan/scan.h"
+#include "pages/shared/address_checker.h"
 #include "sim_flash.h"
 #include "ui/theme.h"
 #include <assert.h>
@@ -61,12 +63,22 @@ static lv_obj_t *find_button(lv_obj_t *root, const char *text) {
   return NULL;
 }
 
+static bool has_label(lv_obj_t *root, const char *text) {
+  if (lv_obj_check_type(root, &lv_label_class) &&
+      strcmp(lv_label_get_text(root), text) == 0)
+    return true;
+  for (uint32_t i = 0; i < lv_obj_get_child_count(root); ++i)
+    if (has_label(lv_obj_get_child(root, i), text))
+      return true;
+  return false;
+}
+
 static void load_key(unsigned seed, wallet_network_t network) {
   wallet_unload();
   assert(key_load_from_mnemonic(mnemonics[seed], NULL,
                                 network == WALLET_NETWORK_TESTNET));
   assert(wallet_init(network));
-  registry_init(network == WALLET_NETWORK_TESTNET);
+  registry_init();
 }
 
 static void add_descriptor(const char *id, unsigned account, bool persist) {
@@ -142,12 +154,33 @@ static void test_network(wallet_network_t network) {
   replace_key(2, true);
   assert(wallet_is_initialized() && wallet_get_network() == network);
   assert(registry_count() == 0);
-  assert(
-      storage_descriptor_exists(STORAGE_FLASH, a, STORAGE_DESCRIPTOR_BIP138));
-  assert(
-      storage_descriptor_exists(STORAGE_FLASH, b, STORAGE_DESCRIPTOR_BIP138));
-  puts("PASS: a key without backups loads with an empty registry; backups "
-       "remain");
+  assert(!registry_name_registered(a) && !registry_name_registered(b));
+  puts("PASS: a key without backups loads with an empty registry, the other "
+       "keys' names free");
+
+  replace_key(1, true);
+  check_registry(b, network);
+  replace_key(0, true);
+  check_registry(a, network);
+  puts("PASS: the other keys' backups remain");
+}
+
+/* The page that asked hid itself: it has to get the control back */
+static void refuse_address(const char *address, const char *reason) {
+  unsigned before = returns;
+  address_checker_check(address, returned, returned, NULL);
+  assert(has_label(lv_screen_active(), reason));
+  lv_tick_inc(3100);
+  lv_timer_handler();
+  assert(returns == before + 1);
+}
+
+static void test_refused_addresses(void) {
+  load_key(0, WALLET_NETWORK_MAINNET);
+  refuse_address("not-an-address", "Invalid address");
+  refuse_address("bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=1",
+                 "Address is for Testnet, wallet is on Mainnet");
+  puts("PASS: a refused address says why and returns to its page");
 }
 
 int main(void) {
@@ -168,6 +201,7 @@ int main(void) {
   test_network(WALLET_NETWORK_MAINNET);
   puts("Testnet (mainnet backups also present):");
   test_network(WALLET_NETWORK_TESTNET);
+  test_refused_addresses();
   lvgl_port_unlock();
   puts("Scan registry regression passed.");
   return 0;

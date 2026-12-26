@@ -1,27 +1,32 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.22)
 project(kern_simulator C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-
-# Configurable display resolution (default 720x720)
-if(NOT DEFINED SIM_LCD_H_RES)
-  set(SIM_LCD_H_RES 720)
-endif()
-if(NOT DEFINED SIM_LCD_V_RES)
-  set(SIM_LCD_V_RES 720)
-endif()
 
 # Board identity (passed from justfile, default wave_4b)
 if(NOT DEFINED SIM_BOARD)
   set(SIM_BOARD "wave_4b")
 endif()
 
-# Board feature flags
-if(SIM_BOARD STREQUAL "wave_35")
+include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/boards.cmake)
+kern_board_load_by_name("${SIM_BOARD}")
+
+# Configurable display resolution (defaults to the selected board's panel)
+if(NOT DEFINED SIM_LCD_H_RES)
+  set(SIM_LCD_H_RES ${KERN_BOARD_WIDTH})
+endif()
+if(NOT DEFINED SIM_LCD_V_RES)
+  set(SIM_LCD_V_RES ${KERN_BOARD_HEIGHT})
+endif()
+
+# Board feature flags derived from boards.json
+if(KERN_BOARD_PMIC STREQUAL "custom")
   set(BSP_HAS_PMIC TRUE)
-elseif(SIM_BOARD STREQUAL "wave_43" OR SIM_BOARD STREQUAL "wave_5"
-       OR SIM_BOARD STREQUAL "wave_7b")
+  if(KERN_BOARD_CAN_POWER_OFF)
+    set(BSP_PMIC_CAN_POWER_OFF TRUE)
+  endif()
+elseif(KERN_BOARD_PMIC STREQUAL "adc")
   set(BSP_BATTERY_ADC TRUE)
 endif()
 
@@ -72,6 +77,11 @@ target_compile_definitions(wally PRIVATE
     BUILD_STANDARD_SECP=1
     ECMULT_WINDOW_SIZE=8
 )
+
+if(APPLE)
+    # macOS lacks explicit_bzero; wally_internal_bzero() tries memset_s first
+    target_compile_definitions(wally PRIVATE HAVE_MEMSET_S=1 __STDC_WANT_LIB_EXT1__=1)
+endif()
 
 # Changes the public struct layouts, so every user of the headers needs it.
 target_compile_definitions(wally PUBLIC WALLY_ABI_NO_ELEMENTS)
@@ -132,6 +142,7 @@ set(STUB_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/esp_idf_stubs/efuse_hmac_sim.c
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/esp_idf_stubs/freertos_sim.c
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/esp_idf_stubs/fw_update_sim.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/platform/esp_idf_stubs/secure_boot_sim.c
 )
 
 # --- Application utilities ---
@@ -140,9 +151,9 @@ set(APP_UTIL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/utils/session_cleanup.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../components/secure_memory/secure_memory.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/utils/bip39_filter.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/utils/camera_pipeline.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/utils/dice_quality.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/utils/estimated_entropy.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../main/utils/session.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/utils/utf8.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/utils/text_file.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/utils/worker_task.c
@@ -167,16 +178,21 @@ set(APP_CORE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/multisig_setup.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/key.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/message_sign.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/payload_classify.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/bip322.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/psbt.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/psbt_audit.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/psbt_classify.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/psbt_sign.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/psbt_gate.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/psbt_parse.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/psbt_review.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/ss_whitelist.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/registry.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/bip138_crypto.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/bip138_keys.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/bip138_backup.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/descriptor_checksum.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/descriptor_type.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/bip32_path.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/script_templates.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/core/address_match.c
@@ -194,27 +210,35 @@ set(APP_CORE_SOURCES
 
 # --- UI components ---
 set(APP_UI_SOURCES
+    ${APP_UI_DIR}/address_label.c
     ${APP_UI_DIR}/dialog.c
     ${APP_UI_DIR}/dropdown_page.c
     ${APP_UI_DIR}/input_helpers.c
     ${APP_UI_DIR}/keyboard.c
     ${APP_UI_DIR}/menu.c
+    ${APP_UI_DIR}/nav.c
     ${APP_UI_DIR}/numeric_keypad.c
     ${APP_UI_DIR}/oneshot.c
     ${APP_UI_DIR}/path_keypad.c
     ${APP_UI_DIR}/power.c
+    ${APP_UI_DIR}/qr_grid_view.c
+    ${APP_UI_DIR}/qr_widget.c
+    ${APP_UI_DIR}/word_grid.c
     ${APP_UI_DIR}/word_selector.c
     ${APP_UI_DIR}/wallet_source_picker.c
     ${APP_UI_DIR}/battery.c
     ${APP_UI_DIR}/key_info.c
     ${APP_UI_DIR}/text_fit.c
     ${APP_UI_DIR}/sankey.c
+    ${APP_UI_DIR}/session.c
     ${APP_UI_DIR}/settings_row.c
 )
 
 # --- PIN pages ---
 set(PIN_PAGE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/pages/pin/pin_page.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/pages/pin/pin_unlock.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/pages/pin/pin_setup.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/pages/pin/pin_settings.c
 )
 
@@ -272,6 +296,7 @@ set(APP_PAGE_SOURCES
     ${APP_PAGES_DIR}/login/login_scan.c
     ${APP_PAGES_DIR}/login/login_settings.c
     ${APP_PAGES_DIR}/login/security_settings.c
+    ${APP_PAGES_DIR}/login/secure_boot_page.c
     ${APP_PAGES_DIR}/login/about.c
     # Load mnemonic
     ${APP_PAGES_DIR}/load_mnemonic/load_menu.c
@@ -287,6 +312,7 @@ set(APP_PAGE_SOURCES
     ${APP_PAGES_DIR}/home/home.c
     ${APP_PAGES_DIR}/home/advanced_tools.c
     ${APP_PAGES_DIR}/home/bip85.c
+    ${APP_PAGES_DIR}/home/mnemonic_xor.c
     ${APP_PAGES_DIR}/home/addresses.c
     ${APP_PAGES_DIR}/home/public_key.c
     ${APP_PAGES_DIR}/home/backup/backup_menu.c
@@ -300,12 +326,16 @@ set(APP_PAGE_SOURCES
     ${APP_PAGES_DIR}/settings/firmware_update.c
     ${APP_PAGES_DIR}/settings/self_test_page.c
     # Shared pages
+    ${APP_PAGES_DIR}/bip_flow/bip388.c
+    ${APP_PAGES_DIR}/bip_flow/bip_flow.c
     ${APP_PAGES_DIR}/shared/address_checker.c
     ${APP_PAGES_DIR}/shared/descriptor_loader.c
     ${APP_PAGES_DIR}/shared/kef_decrypt_page.c
     ${APP_PAGES_DIR}/shared/kef_encrypt_page.c
     ${APP_PAGES_DIR}/shared/key_confirmation.c
     ${APP_PAGES_DIR}/shared/mnemonic_editor.c
+    ${APP_PAGES_DIR}/shared/qr_scanner.c
+    ${APP_PAGES_DIR}/shared/qr_viewer.c
     ${APP_PAGES_DIR}/shared/sd_file_browser.c
     ${APP_PAGES_DIR}/shared/storage_browser.c
     ${APP_PAGES_DIR}/shared/text_input_scan.c
@@ -333,17 +363,16 @@ set(APP_PAGE_SOURCES
 
 # --- QR + k_quirc + cUR ---
 set(QR_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/../main/qr/encoder.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/qr/seedqr.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/qr/parser.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../main/qr/viewer.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../main/qr/export.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/../main/qr/scanner.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/qr/scanner_engine.c
 )
 
 file(GLOB KQUIRC_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../components/k_quirc/src/*.c)
 file(GLOB_RECURSE CUR_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../components/cUR/src/*.c)
 file(GLOB BIP138_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../components/bip138/src/*.c)
+file(GLOB BIP377_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../components/bip377/src/*.c)
 
 add_library(lvgl STATIC
     ${LVGL_SOURCES}
@@ -352,6 +381,10 @@ set_target_properties(lvgl PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(lvgl PUBLIC
     ${LVGL_DIR}
     ${LVGL_DIR}/src
+    # Debian's libsdl2-dev drops headers straight under /usr/include (already
+    # a default search path), but Homebrew's puts them under a non-default
+    # prefix; SDL2_INCLUDE_DIRS covers both without changing the Linux path.
+    ${SDL2_INCLUDE_DIRS}
 )
 target_include_directories(lvgl PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -363,7 +396,7 @@ target_compile_definitions(lvgl PRIVATE
     lv_refr_now=kern_lv_refr_now_real
 )
 target_link_libraries(lvgl PUBLIC
-    SDL2
+    ${SDL2_LIBRARIES}
 )
 
 add_executable(kern_simulator
@@ -379,7 +412,11 @@ add_executable(kern_simulator
     ${KQUIRC_SOURCES}
     ${CUR_SOURCES}
     ${BIP138_SOURCES}
+    ${BIP377_SOURCES}
 )
+
+include(${CMAKE_CURRENT_SOURCE_DIR}/../main/core/sb_digests.cmake)
+kern_generate_sb_digests(${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 # Include paths — order matters: simulator headers shadow ESP-IDF
 target_include_directories(kern_simulator PRIVATE
@@ -393,10 +430,12 @@ target_include_directories(kern_simulator PRIVATE
     ${MBEDTLS_INCLUDE_DIR}
     # Application source tree
     ${CMAKE_CURRENT_SOURCE_DIR}/../main                 # ui/theme.h, core/, utils/, pages/
+    ${CMAKE_CURRENT_BINARY_DIR}/generated               # kern_sb_digests.h
     # Component headers (for kef.c -> deflate_codec, cUR, k_quirc, video)
     ${CMAKE_CURRENT_SOURCE_DIR}/../components
     ${CMAKE_CURRENT_SOURCE_DIR}/../components/bbqr/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../components/bip138/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../components/bip377/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../components/deflate_codec/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../components/k_quirc/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../components/k_quirc/src
@@ -405,6 +444,7 @@ target_include_directories(kern_simulator PRIVATE
     # LVGL
     ${LVGL_DIR}
     ${LVGL_DIR}/src
+    ${SDL2_INCLUDE_DIRS}
 )
 
 target_compile_definitions(kern_simulator PRIVATE
@@ -416,14 +456,10 @@ target_compile_definitions(kern_simulator PRIVATE
     K_QUIRC_BILINEAR_THRESHOLD
     $<$<BOOL:${SIM_WEBCAM}>:SIM_WEBCAM=1>
     $<$<BOOL:${BSP_HAS_PMIC}>:BSP_HAS_PMIC=1>
+    $<$<BOOL:${BSP_PMIC_CAN_POWER_OFF}>:BSP_PMIC_CAN_POWER_OFF=1>
     $<$<BOOL:${BSP_BATTERY_ADC}>:BSP_BATTERY_ADC=1>
-    $<$<STREQUAL:${SIM_BOARD},wave_4b>:CONFIG_KERN_BOARD_WAVE_4B=1>
-    $<$<STREQUAL:${SIM_BOARD},wave_35>:CONFIG_KERN_BOARD_WAVE_35=1>
-    $<$<STREQUAL:${SIM_BOARD},wave_5>:CONFIG_KERN_BOARD_WAVE_5=1>
-    $<$<STREQUAL:${SIM_BOARD},wave_43>:CONFIG_KERN_BOARD_WAVE_43=1>
-    $<$<STREQUAL:${SIM_BOARD},crowpanel>:CONFIG_KERN_BOARD_CROWPANEL=1>
-    $<$<STREQUAL:${SIM_BOARD},wave_7b>:CONFIG_KERN_BOARD_WAVE_7B=1>
-    $<$<STREQUAL:${SIM_BOARD},p4_pico>:CONFIG_KERN_BOARD_P4_PICO=1>
+    ${KERN_BOARD_KCONFIG}=1
+    "CONFIG_KERN_BOARD_NAME=\"${SIM_BOARD}\""
 )
 
 target_compile_options(kern_simulator PRIVATE
@@ -460,7 +496,7 @@ endif()
 
 target_link_libraries(kern_simulator PRIVATE
     lvgl
-    SDL2
+    ${SDL2_LIBRARIES}
     Threads::Threads
     m
     wally
@@ -542,6 +578,18 @@ set_property(TARGET kern_simulator PROPERTY SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/../components/secure_memory/secure_memory.c"
     $<TARGET_OBJECTS:kern_sim_runtime>)
 
+# Renders the main pages to PNG files; scripts/screenshots.sh runs it per board.
+add_executable(kern_sim_screenshots
+    src/screenshots.c
+    ../components/secure_memory/secure_memory.c
+    $<TARGET_OBJECTS:kern_sim_runtime>)
+foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES LINK_OPTIONS)
+    get_target_property(screenshots_${prop} kern_simulator ${prop})
+    if(screenshots_${prop})
+        set_property(TARGET kern_sim_screenshots PROPERTY ${prop} "${screenshots_${prop}}")
+    endif()
+endforeach()
+
 if(NOT APPLE)
     add_executable(kern_sim_cleanup
         tests/cleanup.c
@@ -568,4 +616,17 @@ if(NOT APPLE)
     target_compile_options(kern_sim_scan_registry PRIVATE -UNDEBUG)
     add_test(NAME scan_registry COMMAND kern_sim_scan_registry)
     set_tests_properties(scan_registry PROPERTIES TIMEOUT 30)
+
+    add_executable(kern_sim_bip_flow
+        tests/bip_flow.c
+        ../components/secure_memory/secure_memory.c
+        $<TARGET_OBJECTS:kern_sim_runtime>)
+    foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES LINK_OPTIONS)
+        get_target_property(test_${prop} kern_simulator ${prop})
+        set_property(TARGET kern_sim_bip_flow PROPERTY ${prop} "${test_${prop}}")
+    endforeach()
+    target_compile_options(kern_sim_bip_flow PRIVATE -UNDEBUG)
+    target_link_options(kern_sim_bip_flow PRIVATE -Wl,--wrap=qr_viewer_page_create_with_binary -Wl,--wrap=wallet_descriptor_parse)
+    add_test(NAME bip_flow COMMAND kern_sim_bip_flow)
+    set_tests_properties(bip_flow PROPERTIES TIMEOUT 30)
 endif()

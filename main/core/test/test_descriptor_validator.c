@@ -14,6 +14,7 @@
 #include "../registry.h"
 #include "../storage.h"
 #include "../wallet.h"
+#include "descriptor_helpers.h"
 #include "esp_err.h"
 #include <stdarg.h>
 #include <stdbool.h>
@@ -36,8 +37,7 @@ static void check(const char *name, bool ok) {
   printf("Testing: %s... %s\n", name, ok ? "PASS" : "FAIL");
 }
 
-/* ---------- storage stubs (registry persistence is never reached) ----------
- */
+/* ---------- storage stubs (registry persistence writes nowhere) ---------- */
 
 static int storage_saves;
 
@@ -99,6 +99,7 @@ static const char *TEST_MNEMONIC =
 
 static int done_calls;
 static descriptor_validation_result_t done_result;
+static char done_registry_id[REGISTRY_ID_MAX_LEN];
 static void *done_user_data;
 
 static int info_calls;
@@ -117,6 +118,7 @@ static bool warn_answer;
 static void capture_reset(void) {
   done_calls = 0;
   done_result = (descriptor_validation_result_t)-1;
+  done_registry_id[0] = '\0';
   done_user_data = NULL;
   info_calls = 0;
   memset(&info_seen, 0, sizeof(info_seen));
@@ -132,14 +134,18 @@ static void capture_reset(void) {
   warn_answer = true;
 }
 
-static void done_cb(descriptor_validation_result_t result, void *user_data) {
+static void done_cb(const descriptor_validation_outcome_t *outcome,
+                    void *user_data) {
   done_calls++;
-  done_result = result;
+  done_result = outcome->result;
+  snprintf(done_registry_id, sizeof(done_registry_id), "%s",
+           outcome->registry_id);
   done_user_data = user_data;
 }
 
 static void info_cb(const descriptor_info_t *info,
-                    void (*proceed)(bool, void *)) {
+                    void (*proceed)(bool, void *), void *user_data) {
+  (void)user_data;
   info_calls++;
   info_seen = *info;
   /* The validator frees its policy when the flow completes. */
@@ -161,19 +167,48 @@ static void warn_cb(const char *message, void (*proceed)(bool, void *)) {
     warn_proceed = proceed;
 }
 
+static int id_loc_calls;
+
+static void id_loc_cb(void (*proceed)(const char *id, storage_location_t loc,
+                                      void *user_data),
+                      void *user_data) {
+  id_loc_calls++;
+  proceed("persisted", STORAGE_FLASH, user_data);
+}
+
 static int marker;
+
+/* Counts descriptor parses, to pin how often a load parses its text. */
+static int parse_calls;
+int __real_wally_descriptor_parse(const char *miniscript,
+                                  const struct wally_map *vars_in,
+                                  uint32_t network, uint32_t flags,
+                                  struct wally_descriptor **output);
+int __wrap_wally_descriptor_parse(const char *miniscript,
+                                  const struct wally_map *vars_in,
+                                  uint32_t network, uint32_t flags,
+                                  struct wally_descriptor **output) {
+  parse_calls++;
+  return __real_wally_descriptor_parse(miniscript, vars_in, network, flags,
+                                       output);
+}
 
 static descriptor_validation_result_t run(const char *desc) {
   capture_reset();
-  descriptor_validate_and_load(desc, done_cb, warn_cb, info_cb, NULL, &marker);
+  descriptor_validate_and_load(desc, done_cb, warn_cb, info_cb, &marker);
   return done_result;
 }
 
-static descriptor_validation_result_t run_watch(const char *desc,
-                                                wallet_network_t net) {
+static descriptor_validation_result_t
+run_watch_on(const char *desc, wallet_network_t test_network) {
   capture_reset();
-  descriptor_validate_and_load_watch_only(desc, net, done_cb, info_cb, &marker);
+  descriptor_validate_and_load_watch_only(desc, test_network, done_cb, info_cb,
+                                          &marker);
   return done_result;
+}
+
+static descriptor_validation_result_t run_watch(const char *desc) {
+  return run_watch_on(desc, WALLET_NETWORK_TESTNET);
 }
 
 /* ---------- fixtures ---------- */
@@ -227,6 +262,11 @@ static const char *pub_at(const char *path, bool xonly) {
   bip32_key_free(k);
   return slot;
 }
+
+#define FOREIGN_TPUB_DESC                                                      \
+  "wpkh([58b7f8dc/84'/1'/0']"                                                  \
+  "tpubDEPBvXvhta3pjVaKokqC3eeMQnszj9ehFaA2zD5nSdkaccwGAizu8jVB2NeSpvmP2P52M"  \
+  "BoZvNCixqXRJnTyXx51FQzARR63tjxQSyP3Btw/0/*)"
 
 /* Captured while a key is loaded, for the keyless watch-only stage. */
 static char X84_0[120], X84_1[120], X86_0[120], X86_1[120];
@@ -303,7 +343,7 @@ static void test_preconditions(void) {
   check("NULL descriptor: internal error",
         run(NULL) == VALIDATION_INTERNAL_ERROR && done_user_data == &marker);
   capture_reset();
-  descriptor_validate_and_load(wpkh84(), NULL, warn_cb, info_cb, NULL, NULL);
+  descriptor_validate_and_load(wpkh84(), NULL, warn_cb, info_cb, NULL);
   check("NULL completion callback tolerated", info_calls == 0);
   registry_clear();
 }
@@ -313,7 +353,9 @@ static void test_static_gates(void) {
   const char *upper =
       descf("wpkh([" FP "/84H/0H/0H]%s/0/*)", xpub_at("m/84'/0'/0'"));
   check("uppercase H hardened marker rejected",
-        run(upper) == VALIDATION_INVALID_HARDENED_NOTATION);
+        run(upper) == VALIDATION_INVALID_HARDENED_NOTATION &&
+            descriptor_validate_keyed(upper, NULL) ==
+                VALIDATION_INVALID_HARDENED_NOTATION);
   check("hardened notation rejection is synchronous and silent",
         done_calls == 1 && info_calls == 0);
 
@@ -762,12 +804,12 @@ static void test_single_sig_success(void) {
   registry_clear();
   capture_reset();
   info_answer = false;
-  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, info_cb, NULL, NULL);
+  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, info_cb, NULL);
   check("declining the info dialog", done_result == VALIDATION_USER_DECLINED);
   check("declined descriptor not registered", registry_count() == 0);
 
   capture_reset();
-  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, NULL, NULL, NULL);
+  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, NULL, NULL);
   check("NULL info callback auto-confirms",
         done_result == VALIDATION_SUCCESS && registry_count() == 1);
 
@@ -796,7 +838,7 @@ static void test_purpose_binding_warning(void) {
   capture_reset();
   warn_auto = false;
   info_auto = false;
-  descriptor_validate_and_load(mixed, done_cb, warn_cb, info_cb, NULL, NULL);
+  descriptor_validate_and_load(mixed, done_cb, warn_cb, info_cb, NULL);
   check("purpose/script mismatch raises the warning first",
         warn_calls == 1 && info_calls == 0 && done_calls == 0);
   check("warning names the purpose and the script",
@@ -811,13 +853,13 @@ static void test_purpose_binding_warning(void) {
   registry_clear();
   capture_reset();
   warn_answer = false;
-  descriptor_validate_and_load(mixed, done_cb, warn_cb, info_cb, NULL, NULL);
+  descriptor_validate_and_load(mixed, done_cb, warn_cb, info_cb, NULL);
   check("declining the warning stops the flow",
         done_result == VALIDATION_USER_DECLINED && info_calls == 0 &&
             registry_count() == 0);
 
   capture_reset();
-  descriptor_validate_and_load(mixed, done_cb, NULL, info_cb, NULL, NULL);
+  descriptor_validate_and_load(mixed, done_cb, NULL, info_cb, NULL);
   check("NULL warning callback auto-declines",
         done_result == VALIDATION_USER_DECLINED && info_calls == 0);
 
@@ -825,8 +867,7 @@ static void test_purpose_binding_warning(void) {
       descf("sh(wpkh([" FP "/84'/0'/0']%s/0/*))", xpub_at("m/84'/0'/0'"));
   capture_reset();
   warn_auto = false;
-  descriptor_validate_and_load(sh_wsh_84, done_cb, warn_cb, info_cb, NULL,
-                               NULL);
+  descriptor_validate_and_load(sh_wsh_84, done_cb, warn_cb, info_cb, NULL);
   check("purpose 84 inside sh(wpkh) warns with the wrapper name",
         warn_calls == 1 && strstr(warn_msg, "purpose-84") &&
             strstr(warn_msg, "sh(wpkh)"));
@@ -848,7 +889,8 @@ static void test_multisig_and_miniscript(void) {
   check("2-of-3 sortedmulti accepted", run(ms2of3) == VALIDATION_SUCCESS);
   check("info: multisig 2 of 3",
         info_seen.is_multisig && !info_seen.is_miniscript &&
-            info_seen.threshold == 2 && info_seen.num_keys == 3);
+            info_seen.threshold == 2 && info_seen.num_keys == 3 &&
+            info_seen.is_sorted);
   check("info: cosigner fingerprint reported",
         strcmp(info_seen.keys[1].fingerprint_hex, "DEADBEEF") == 0 &&
             strcmp(info_seen.keys[1].derivation, "m/48'/0'/1'/2'") == 0);
@@ -856,14 +898,18 @@ static void test_multisig_and_miniscript(void) {
         strcmp(info_seen.keys[2].fingerprint_hex, "N/A") == 0 &&
             strcmp(info_seen.keys[2].derivation, "N/A") == 0 &&
             strcmp(info_seen.keys[2].xpub, c) == 0);
-  check("session label Multisig (2 of 3)",
-        registry_has_label("Multisig (2 of 3)"));
+  check("session label sortedmulti 2 of 3",
+        registry_has_label("sortedmulti 2 of 3"));
 
   const char *ms_ours_last = descf("wsh(multi(1,[deadbeef/48'/0'/1'/2']%s/0/*,"
                                    "[" FP "/48'/0'/0'/2']%s/0/*))",
                                    b, a);
   check("our key found at a later index",
         run(ms_ours_last) == VALIDATION_SUCCESS);
+  check("info: multi is not sorted", info_seen.is_multisig &&
+                                         !info_seen.is_sorted &&
+                                         info_seen.threshold == 1);
+  check("session label multi 1 of 2", registry_has_label("multi 1 of 2"));
 
   const char *msc1 = descf("wsh(and_v(v:pk([" FP "/48'/0'/0'/2']%s/0/*),"
                            "older(144)))",
@@ -1046,18 +1092,21 @@ static void test_network(void) {
   check("tpub descriptor on a mainnet wallet is a network mismatch",
         run(testnet_desc) == VALIDATION_NETWORK_MISMATCH);
 
-  wallet_network_t net = WALLET_NETWORK_MAINNET;
-  check("infer network: xpub is mainnet",
-        descriptor_infer_network(wpkh84(), &net) &&
-            net == WALLET_NETWORK_MAINNET);
-  check("infer network: tpub is testnet",
-        descriptor_infer_network(testnet_desc, &net) &&
-            net == WALLET_NETWORK_TESTNET);
-  check("infer network: garbage fails",
-        !descriptor_infer_network("wpkh(nope)", &net));
-  check("infer network: NULL args fail",
-        !descriptor_infer_network(NULL, &net) &&
-            !descriptor_infer_network(wpkh84(), NULL));
+  const char *mainnet_desc = wpkh84();
+  char *address = NULL;
+  check("wallet switches to regtest",
+        key_set_network(true) && wallet_init(WALLET_NETWORK_REGTEST));
+  check("xpub descriptor on a regtest wallet is a network mismatch",
+        run(mainnet_desc) == VALIDATION_NETWORK_MISMATCH);
+  check("tpub descriptor on a regtest wallet gives bcrt addresses",
+        run(testnet_desc) == VALIDATION_SUCCESS && registry_count() == 1 &&
+            wally_descriptor_to_address(registry_get(0)->desc, 0, 0, 0, 0,
+                                        &address) == WALLY_OK &&
+            strncmp(address, "bcrt1", 5) == 0);
+  wally_free_string(address);
+  registry_clear();
+  check("wallet switches back to mainnet",
+        key_set_network(false) && wallet_init(WALLET_NETWORK_MAINNET));
 }
 
 static void test_dedup(void) {
@@ -1065,20 +1114,14 @@ static void test_dedup(void) {
   check("first load succeeds", run(wpkh84()) == VALIDATION_SUCCESS);
   char first_id[REGISTRY_ID_MAX_LEN];
   snprintf(first_id, sizeof(first_id), "%s", registry_get(0)->id);
-  char dup_id[REGISTRY_ID_MAX_LEN];
-  check("no duplicate id pending after a success",
-        !descriptor_validator_get_duplicate_id(dup_id, sizeof(dup_id)));
+  check("keyed success reports the registered session id",
+        strcmp(done_registry_id, first_id) == 0);
 
   check("second load of the same descriptor is a duplicate",
         run(wpkh84()) == VALIDATION_DUPLICATE);
   check("duplicate is silent", info_calls == 0);
-  check("duplicate id names the existing entry",
-        descriptor_validator_get_duplicate_id(dup_id, sizeof(dup_id)) &&
-            strcmp(dup_id, first_id) == 0);
-  check("duplicate id refuses a short buffer",
-        !descriptor_validator_get_duplicate_id(dup_id, 4));
-  check("duplicate id refuses NULL",
-        !descriptor_validator_get_duplicate_id(NULL, sizeof(dup_id)));
+  check("duplicate outcome names the existing entry",
+        strcmp(done_registry_id, first_id) == 0);
 
   const char *h_variant =
       descf("wpkh([" FP "/84h/0h/0h]%s/0/*)", xpub_at("m/84'/0'/0'"));
@@ -1108,8 +1151,8 @@ static void test_dedup(void) {
   check("different account is not a duplicate",
         run(other) == VALIDATION_SUCCESS && registry_count() == 2);
   check("distinct ids", strcmp(registry_get(0)->id, registry_get(1)->id) != 0);
-  check("duplicate id cleared by the next validation",
-        !descriptor_validator_get_duplicate_id(dup_id, sizeof(dup_id)));
+  check("new keyed success reports its own session id",
+        strcmp(done_registry_id, registry_get(1)->id) == 0);
 
   registry_clear();
   check("cleared session accepts the descriptor again",
@@ -1117,11 +1160,32 @@ static void test_dedup(void) {
   registry_clear();
 }
 
+/* descriptor_validate_and_load_persistent() registers under the id it is
+ * given, so a descriptor already loaded gets a second id. */
+static void test_persistent_registration(void) {
+  registry_clear();
+  check("seed descriptor loads", run(wpkh84()) == VALIDATION_SUCCESS);
+
+  capture_reset();
+  id_loc_calls = 0;
+  descriptor_validate_and_load_persistent(wpkh84(), done_cb, warn_cb, info_cb,
+                                          id_loc_cb, &marker);
+  check("persistent registration of a loaded descriptor is reviewed",
+        done_result == VALIDATION_SUCCESS && info_calls == 1);
+  check("persistent registration requests the storage id", id_loc_calls == 1);
+  check("persistent registration adds a second entry",
+        registry_count() == 2 && registry_find_by_id("persisted") &&
+            registry_find_by_id("persisted")->persisted);
+  check("persistent success reports the registered id",
+        strcmp(done_registry_id, "persisted") == 0);
+  registry_clear();
+}
+
 static void test_generation_guard(void) {
   registry_clear();
   capture_reset();
   info_auto = false;
-  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, info_cb, NULL, NULL);
+  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, info_cb, NULL);
   void (*canceled_proceed)(bool, void *) = info_proceed;
   descriptor_validation_cancel();
   descriptor_validation_cancel();
@@ -1130,7 +1194,7 @@ static void test_generation_guard(void) {
         done_calls == 0 && registry_count() == 0);
   capture_reset();
   info_auto = false;
-  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, info_cb, NULL, NULL);
+  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, info_cb, NULL);
   void (*stale_proceed)(bool, void *) = info_proceed;
   check("first flow waits on the info dialog",
         info_calls == 1 && done_calls == 0 && stale_proceed != NULL);
@@ -1138,7 +1202,7 @@ static void test_generation_guard(void) {
   const char *other =
       descf("wpkh([" FP "/84'/0'/1']%s/0/*)", xpub_at("m/84'/0'/1'"));
   capture_reset();
-  descriptor_validate_and_load(other, done_cb, warn_cb, info_cb, NULL, NULL);
+  descriptor_validate_and_load(other, done_cb, warn_cb, info_cb, NULL);
   check("second flow completes while the first is abandoned",
         done_calls == 1 && done_result == VALIDATION_SUCCESS &&
             registry_count() == 1);
@@ -1146,13 +1210,12 @@ static void test_generation_guard(void) {
   stale_proceed(true, NULL);
   check("stale confirmation from the abandoned flow is ignored",
         done_calls == 1 && registry_count() == 1);
-  char dup[REGISTRY_ID_MAX_LEN];
   check("abandoned descriptor was never registered",
-        !registry_session_has_duplicate(wpkh84(), dup, sizeof(dup)));
+        !registry_entry_is_text(registry_get(0), wpkh84()));
 
   capture_reset();
   info_auto = false;
-  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, info_cb, NULL, NULL);
+  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, info_cb, NULL);
   void (*live_proceed)(bool, void *) = info_proceed;
   live_proceed(true, NULL);
   check("live confirmation completes its flow",
@@ -1167,11 +1230,11 @@ static void test_generation_guard(void) {
   warn_auto = false;
   const char *mixed =
       descf("wpkh([" FP "/44'/0'/0']%s/0/*)", xpub_at("m/44'/0'/0'"));
-  descriptor_validate_and_load(mixed, done_cb, warn_cb, info_cb, NULL, NULL);
+  descriptor_validate_and_load(mixed, done_cb, warn_cb, info_cb, NULL);
   void (*stale_warn)(bool, void *) = warn_proceed;
   check("warning flow waits", warn_calls == 1 && done_calls == 0);
   capture_reset();
-  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, info_cb, NULL, NULL);
+  descriptor_validate_and_load(wpkh84(), done_cb, warn_cb, info_cb, NULL);
   check("new flow completes while a warning was pending",
         done_result == VALIDATION_SUCCESS);
   stale_warn(true, NULL);
@@ -1180,23 +1243,99 @@ static void test_generation_guard(void) {
   registry_clear();
 }
 
+/* The network of a watch-only load comes from its keys. */
+static void test_watch_only_network(const char *mainnet_desc) {
+  static const struct {
+    const char *name;
+    const char *desc; /* NULL for mainnet_desc */
+    wallet_network_t test_network, expected;
+    int parses;
+    const char *hrp;
+  } cases[] = {
+      {"xpub is mainnet", NULL, WALLET_NETWORK_TESTNET, WALLET_NETWORK_MAINNET,
+       1, "bc1"},
+      {"xpub is mainnet under the regtest setting", NULL,
+       WALLET_NETWORK_REGTEST, WALLET_NETWORK_MAINNET, 1, "bc1"},
+      {"tpub is testnet", FOREIGN_TPUB_DESC, WALLET_NETWORK_TESTNET,
+       WALLET_NETWORK_TESTNET, 2, "tb1"},
+      {"tpub is regtest under the regtest setting", FOREIGN_TPUB_DESC,
+       WALLET_NETWORK_REGTEST, WALLET_NETWORK_REGTEST, 2, "bcrt1"},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    const char *desc = cases[i].desc ? cases[i].desc : mainnet_desc;
+    char name[96];
+    char *address = NULL;
+    wallet_clear_watch_only();
+    parse_calls = 0;
+    bool loaded =
+        run_watch_on(desc, cases[i].test_network) == VALIDATION_SUCCESS &&
+        registry_count() == 1;
+    snprintf(name, sizeof(name), "watch-only: %s", cases[i].name);
+    check(name, loaded && wallet_is_watch_only() &&
+                    wallet_get_network() == cases[i].expected &&
+                    wally_descriptor_to_address(registry_get(0)->desc, 0, 0, 0,
+                                                0, &address) == WALLY_OK &&
+                    strncmp(address, cases[i].hrp, strlen(cases[i].hrp)) == 0);
+    snprintf(name, sizeof(name),
+             "watch-only: %s, parsed once per network tried", cases[i].name);
+    check(name, parse_calls == cases[i].parses);
+    wally_free_string(address);
+  }
+  wallet_clear_watch_only();
+  check("watch-only: garbage is a parse error outside watch-only mode",
+        run_watch("wpkh(nope)") == VALIDATION_PARSE_ERROR &&
+            !wallet_is_watch_only() && registry_count() == 0);
+}
+
+/* A load that does not finish leaves the wallet's mode and network alone. */
+static void test_watch_only_unfinished(const char *mainnet_desc) {
+  wallet_set_watch_only(WALLET_NETWORK_REGTEST);
+  wallet_clear_watch_only();
+
+  check("watch-only: a rejected load does not enter watch-only mode",
+        run_watch(descf("tr(" XONLY_G ",pk([cafebabe/86'/0'/0']%s/0/*))",
+                        X86_0)) == VALIDATION_TR_INTERNAL_NOT_UNSPENDABLE &&
+            !wallet_is_watch_only() &&
+            wallet_get_network() == WALLET_NETWORK_REGTEST);
+
+  capture_reset();
+  info_answer = false;
+  descriptor_validate_and_load_watch_only(mainnet_desc, WALLET_NETWORK_TESTNET,
+                                          done_cb, info_cb, NULL);
+  check("watch-only: a declined load does not enter watch-only mode",
+        done_result == VALIDATION_USER_DECLINED && !wallet_is_watch_only() &&
+            wallet_get_network() == WALLET_NETWORK_REGTEST);
+
+  capture_reset();
+  info_auto = false;
+  descriptor_validate_and_load_watch_only(mainnet_desc, WALLET_NETWORK_TESTNET,
+                                          done_cb, info_cb, NULL);
+  descriptor_validation_cancel();
+  check("watch-only: a canceled load does not enter watch-only mode",
+        info_calls == 1 && done_calls == 0 && !wallet_is_watch_only() &&
+            wallet_get_network() == WALLET_NETWORK_REGTEST);
+}
+
 static void test_watch_only(void) {
   registry_clear();
   const char *foreign = descf("wpkh([deadbeef/84'/0'/0']%s/0/*)", X84_0);
   check("watch-only refused while a key is loaded",
-        run_watch(foreign, WALLET_NETWORK_MAINNET) ==
-                VALIDATION_INTERNAL_ERROR &&
-            info_calls == 0 && registry_count() == 0);
+        run_watch(foreign) == VALIDATION_INTERNAL_ERROR && info_calls == 0 &&
+            registry_count() == 0 && !wallet_is_watch_only());
 
   key_unload();
   wallet_cleanup();
-  wallet_set_watch_only(WALLET_NETWORK_MAINNET);
 
   check("keyed validation without a key is an internal error",
         run(foreign) == VALIDATION_INTERNAL_ERROR);
 
+  test_watch_only_network(foreign);
+  test_watch_only_unfinished(foreign);
+
   check("watch-only loads a foreign descriptor",
-        run_watch(foreign, WALLET_NETWORK_MAINNET) == VALIDATION_SUCCESS);
+        run_watch(foreign) == VALIDATION_SUCCESS);
+  check("watch-only success leaves registry_id empty",
+        done_registry_id[0] == '\0');
   check("watch-only info dialog shown", info_calls == 1);
   check("watch-only info: foreign fingerprint reported",
         strcmp(info_seen.keys[0].fingerprint_hex, "DEADBEEF") == 0);
@@ -1204,16 +1343,14 @@ static void test_watch_only(void) {
   check("watch-only entry labelled with its script type",
         registry_has_label("Single-sig (wpkh)"));
 
-  check("watch-only dedup",
-        run_watch(foreign, WALLET_NETWORK_MAINNET) == VALIDATION_DUPLICATE);
+  check("watch-only dedup", run_watch(foreign) == VALIDATION_DUPLICATE);
   check("watch-only dedup ignores the key origin",
-        run_watch(descf("wpkh(%s/0/*)", X84_0), WALLET_NETWORK_MAINNET) ==
-            VALIDATION_DUPLICATE);
+        run_watch(descf("wpkh(%s/0/*)", X84_0)) == VALIDATION_DUPLICATE);
 
   capture_reset();
   info_answer = false;
   descriptor_validate_and_load_watch_only(
-      descf("wpkh([deadbeef/84'/0'/1']%s/0/*)", X84_1), WALLET_NETWORK_MAINNET,
+      descf("wpkh([deadbeef/84'/0'/1']%s/0/*)", X84_1), WALLET_NETWORK_TESTNET,
       done_cb, info_cb, NULL);
   check("watch-only decline",
         done_result == VALIDATION_USER_DECLINED && registry_count() == 1);
@@ -1222,30 +1359,30 @@ static void test_watch_only(void) {
       descf("tr([deadbeef/86'/0'/1']%s/0/*,pk([cafebabe/86'/0'/0']%s/0/*))",
             X86_1, X86_0);
   check("watch-only cannot classify an external key-path",
-        run_watch(tr_ext, WALLET_NETWORK_MAINNET) == VALIDATION_SUCCESS &&
+        run_watch(tr_ext) == VALIDATION_SUCCESS &&
             info_seen.tr_keypath == TR_KEYPATH_NONE);
 
   const char *tr_nums =
       descf("tr(" NUMS_H ",pk([cafebabe/86'/0'/0']%s/0/*))", X86_0);
   check("watch-only still recognises a NUMS key-path",
-        run_watch(tr_nums, WALLET_NETWORK_MAINNET) == VALIDATION_SUCCESS &&
+        run_watch(tr_nums) == VALIDATION_SUCCESS &&
             info_seen.tr_keypath == TR_KEYPATH_NUMS);
 
   const char *tr_bare =
       descf("tr(" XONLY_G ",pk([cafebabe/86'/0'/0']%s/0/*))", X86_0);
   check("watch-only keeps the structural taproot gate",
-        run_watch(tr_bare, WALLET_NETWORK_MAINNET) ==
-            VALIDATION_TR_INTERNAL_NOT_UNSPENDABLE);
+        run_watch(tr_bare) == VALIDATION_TR_INTERNAL_NOT_UNSPENDABLE);
 
   char buf[8192];
   check("watch-only rejects more keys than letter IDs",
-        run_watch(tr_multi_a(buf, sizeof(buf), DESCRIPTOR_INFO_MAX_KEYS + 1),
-                  WALLET_NETWORK_MAINNET) == VALIDATION_TOO_MANY_KEYS);
+        run_watch(tr_multi_a(buf, sizeof(buf), DESCRIPTOR_INFO_MAX_KEYS + 1)) ==
+            VALIDATION_TOO_MANY_KEYS);
 
   check("watch-only hardened notation gate",
-        run_watch(descf("wpkh([deadbeef/84H/0H/0H]%s/0/*)", X84_0),
-                  WALLET_NETWORK_MAINNET) ==
+        run_watch(descf("wpkh([deadbeef/84H/0H/0H]%s/0/*)", X84_0)) ==
             VALIDATION_INVALID_HARDENED_NOTATION);
+  check("watch-only text with an H that is no descriptor is a parse error",
+        run_watch("m/84H/0H/0H") == VALIDATION_PARSE_ERROR);
 
   wallet_clear_watch_only();
   check("clearing watch-only empties the session", registry_count() == 0);
@@ -1278,6 +1415,7 @@ int main(void) {
   test_long_policy();
   test_network();
   test_dedup();
+  test_persistent_registration();
   test_generation_guard();
   test_watch_only();
 
